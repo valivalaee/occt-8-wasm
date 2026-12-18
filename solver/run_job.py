@@ -57,10 +57,15 @@ def main():
     write_status(jd, state='running')
     try:
         inp_path = os.path.join(jd, 'input.enc')
+        here = os.path.dirname(os.path.abspath(__file__))
         if os.path.exists(inp_path):
-            job = json.loads(dec(pw, open(inp_path, 'rb').read()).decode('utf8'))
-        elif a.job == 'selftest':
-            job = {'inp': open(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'selftest.inp'), encoding='utf8').read(), 'name': 'selftest'}
+            raw = dec(pw, open(inp_path, 'rb').read())
+            if raw[:2] == b'\x1f\x8b':   # the CAD sends the payload gzipped; plain JSON is still accepted
+                raw = gzip.decompress(raw)
+            job = json.loads(raw.decode('utf8'))
+        elif a.job.startswith('selftest') and os.path.exists(os.path.join(here, a.job + '.inp')):
+            # selftest / selftest_roller ... : built-in verification models kept next to this script
+            job = {'inp': open(os.path.join(here, a.job + '.inp'), encoding='utf8').read(), 'name': a.job}
         else:
             raise RuntimeError('input.enc not found')
         tmp = tempfile.mkdtemp()
@@ -82,13 +87,15 @@ def main():
         res['maxU'], res['nodes'] = mx, n
         ok = r.returncode == 0 and 'frd' in res
         open(os.path.join(jd, 'result.enc'), 'wb').write(enc(pw, gzip.compress(json.dumps(res).encode('utf8'))))
-        write_status(jd, state='done' if ok else 'failed', secs=round(time.time() - t0, 1), maxU=mx, nodes=n, rc=r.returncode)
+        errs = [l.strip() for l in log.splitlines() if '*ERROR' in l]
+        extra = {} if ok else {'error': (errs[-1] if errs else 'ccx rc=%d' % r.returncode)[:300]}
+        write_status(jd, state='done' if ok else 'failed', secs=round(time.time() - t0, 1), maxU=mx, nodes=n, rc=r.returncode, **extra)
         print('maxU =', mx, 'nodes =', n, 'rc =', r.returncode)
         print(log[-3000:])
         if not ok:
             sys.exit(1)
     except Exception as e:
-        write_status(jd, state='failed', error=str(e)[:500], secs=round(time.time() - t0, 1))
+        write_status(jd, state='failed', error=(str(e) or type(e).__name__)[:500], secs=round(time.time() - t0, 1))
         raise
 
 if __name__ == '__main__':
