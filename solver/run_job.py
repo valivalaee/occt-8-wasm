@@ -36,6 +36,56 @@ def parse_dat(text):
                 on = False
     return mx, n
 
+def parse_aster(text):
+    """job.resu (IMPR_TABLE ... FORMAT='TABLEAU', TITRE='@@DEPL t' ...) -> blocks [{t, DISP:{id:[..]}, STRESS:{..}, PE:{..}}]"""
+    blocks, cur, names, kind, t = {}, None, None, None, None
+    for ln in text.splitlines():
+        if '@@' in ln:
+            m = re.search(r'@@(DEPL|SIEF|PEEQ)\s+([-+0-9.eE]+)', ln)
+            if m:
+                kind, t = m.group(1), float(m.group(2))
+                names = None
+                cur = blocks.setdefault(round(t, 9), {'t': t, 'DISP': {}, 'STRESS': {}, 'PE': {}})
+            continue
+        p = ln.replace('#', ' ').replace(',', ' ').split()
+        if not p or cur is None:
+            continue
+        if 'NOEUD' in p:
+            names = p
+            continue
+        m = re.fullmatch(r'N(\d+)', p[0])
+        if not m or names is None:
+            continue
+        try:
+            v = [float(x) for x in p[1:]]
+        except ValueError:
+            continue
+        i = m.group(1)
+        if kind == 'DEPL' and len(v) >= 3:
+            cur['DISP'][i] = v[:3]
+        elif kind == 'SIEF' and len(v) >= 6:
+            # Aster order SIXX SIYY SIZZ SIXY SIYZ SIXZ -> ccx order xx yy zz xy yz zx (same)
+            cur['STRESS'][i] = v[:6]
+        elif kind == 'PEEQ' and len(v) >= 1:
+            cur['PE'][i] = [v[0]]
+    return [blocks[k] for k in sorted(blocks)]
+
+def run_aster(job, tmp):
+    for name, key in (('job.comm', 'comm'), ('job.mail', 'mail'), ('study.export', 'export')):
+        open(os.path.join(tmp, name), 'w', encoding='utf8').write(job[key])
+    os.chmod(tmp, 0o777)
+    img = os.environ.get('ASTER_IMAGE', 'simvia/code_aster:stable')
+    cmd = ['docker', 'run', '--rm', '-v', tmp + ':/home/user/data', '-w', '/home/user/data', img,
+           'bash', '-i', '-c', 'run_aster study.export']
+    r = subprocess.run(cmd, capture_output=True, text=True, timeout=5.5 * 3600)
+    log = (r.stdout or '') + (r.stderr or '')
+    mess = os.path.join(tmp, 'job.mess')
+    if os.path.exists(mess):
+        log += '\n--- job.mess (tail) ---\n' + open(mess, encoding='utf8', errors='replace').read()[-12000:]
+    resu = os.path.join(tmp, 'job.resu')
+    blocks = parse_aster(open(resu, encoding='utf8', errors='replace').read()) if os.path.exists(resu) else []
+    return r.returncode, log, blocks
+
 def write_status(jd, **kw):
     kw['t'] = int(time.time())
     with open(os.path.join(jd, 'status.json'), 'w') as f:
@@ -69,6 +119,26 @@ def main():
         else:
             raise RuntimeError('input.enc not found')
         tmp = tempfile.mkdtemp()
+        if job.get('engine') == 'aster':
+            rc, log, blocks = run_aster(job, tmp)
+            mx, n = 0.0, 0
+            if blocks:
+                d = blocks[-1]['DISP']
+                n = len(d)
+                mx = max([(v[0]**2 + v[1]**2 + v[2]**2) ** 0.5 for v in d.values()] or [0.0])
+            ok = rc == 0 and bool(blocks) and mx > 0
+            errs = [l.strip() for l in log.splitlines() if '<F>' in l or 'Erreur' in l or 'ERROR' in l]
+            res = {'log': log[-20000:], 'rc': rc, 'aster': {'blocks': blocks}, 'maxU': mx, 'nodes': n}
+            if not ok:
+                res['error'] = (errs[-1] if errs else 'code_aster rc=%d' % rc)[:300]
+            open(os.path.join(jd, 'result.enc'), 'wb').write(enc(pw, gzip.compress(json.dumps(res).encode('utf8'))))
+            extra = {} if ok else {'error': res['error']}
+            write_status(jd, state='done' if ok else 'failed', secs=round(time.time() - t0, 1), maxU=mx, nodes=n, rc=rc, engine='aster', **extra)
+            print('aster maxU =', mx, 'nodes =', n, 'rc =', rc)
+            print(log[-3000:])
+            if not ok:
+                sys.exit(1)
+            return
         base = os.path.join(tmp, 'job')
         open(base + '.inp', 'w', encoding='utf8').write(job['inp'])
         ccx = shutil.which('ccx') or shutil.which('ccx_2.21') or shutil.which('ccx_2.19')
