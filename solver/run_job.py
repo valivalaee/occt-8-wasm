@@ -36,25 +36,36 @@ def parse_dat(text):
                 on = False
     return mx, n
 
-def parse_aster(text):
-    """job.resu (IMPR_TABLE ... FORMAT='TABLEAU', TITRE='@@DEPL t' ...) -> blocks [{t, DISP:{id:[..]}, STRESS:{..}, PE:{..}}]"""
-    blocks, cur, names, kind, t = {}, None, None, None, None
+def parse_aster(text, times=None, tmax=None):
+    """job.resu (IMPR_TABLE ... FORMAT='TABLEAU') -> blocks [{t, DISP:{id:[..]}, STRESS:{..}, PE:{..}}].
+    Tables are recognised by their header line (contains NOEUD) and the columns (DX / SIXX / V1..V9);
+    the k-th DEPL table is the k-th requested time (TITRE is not relied upon)."""
+    times = list(times or [])
+    blocks, cur, kind, cols, nd = {}, None, None, None, 0
     for ln in text.splitlines():
-        if '@@' in ln:
-            m = re.search(r'@@(DEPL|SIEF|PEEQ)\s+([-+0-9.eE]+)', ln)
-            if m:
-                kind, t = m.group(1), float(m.group(2))
-                names = None
-                cur = blocks.setdefault(round(t, 9), {'t': t, 'DISP': {}, 'STRESS': {}, 'PE': {}})
-            continue
         p = ln.replace('#', ' ').replace(',', ' ').split()
-        if not p or cur is None:
+        if not p:
             continue
         if 'NOEUD' in p:
-            names = p
+            cols = p
+            if 'DX' in p:
+                kind = 'DEPL'
+                t = times[nd] if nd < len(times) else float(nd + 1)
+                nd += 1
+            elif 'SIXX' in p:
+                kind, t = 'SIEF', (tmax if tmax is not None else (times[-1] if times else 1.0))
+            elif any(re.fullmatch(r'V\d+', c) for c in p):
+                kind, t = 'PEEQ', (tmax if tmax is not None else (times[-1] if times else 1.0))
+            else:
+                kind = None
+                cur = None
+                continue
+            cur = blocks.setdefault(round(t, 9), {'t': t, 'DISP': {}, 'STRESS': {}, 'PE': {}})
             continue
-        m = re.fullmatch(r'N(\d+)', p[0])
-        if not m or names is None:
+        if cur is None or kind is None:
+            continue
+        m = re.fullmatch(r"'?N?(\d+)'?", p[0])
+        if not m:
             continue
         try:
             v = [float(x) for x in p[1:]]
@@ -62,12 +73,11 @@ def parse_aster(text):
             continue
         i = m.group(1)
         if kind == 'DEPL' and len(v) >= 3:
-            cur['DISP'][i] = v[:3]
+            cur['DISP'][i] = v[-3:] if len(v) > 3 and 'INST' in cols else v[:3]
         elif kind == 'SIEF' and len(v) >= 6:
-            # Aster order SIXX SIYY SIZZ SIXY SIYZ SIXZ -> ccx order xx yy zz xy yz zx (same)
-            cur['STRESS'][i] = v[:6]
+            cur['STRESS'][i] = v[-6:] if len(v) > 6 else v[:6]
         elif kind == 'PEEQ' and len(v) >= 1:
-            cur['PE'][i] = [v[0]]
+            cur['PE'][i] = [v[-1]]
     return [blocks[k] for k in sorted(blocks)]
 
 def run_aster(job, tmp):
@@ -83,8 +93,10 @@ def run_aster(job, tmp):
     if os.path.exists(mess):
         log += '\n--- job.mess (tail) ---\n' + open(mess, encoding='utf8', errors='replace').read()[-12000:]
     resu = os.path.join(tmp, 'job.resu')
-    blocks = parse_aster(open(resu, encoding='utf8', errors='replace').read()) if os.path.exists(resu) else []
-    return r.returncode, log, blocks
+    txt = open(resu, encoding='utf8', errors='replace').read() if os.path.exists(resu) else ''
+    blocks = parse_aster(txt, job.get('times'), job.get('tmax'))
+    diag = {'files': sorted(os.listdir(tmp)), 'resu_bytes': len(txt), 'resu_head': txt[:1500]}
+    return r.returncode, log, blocks, diag
 
 def write_status(jd, **kw):
     kw['t'] = int(time.time())
@@ -120,7 +132,7 @@ def main():
             raise RuntimeError('input.enc not found')
         tmp = tempfile.mkdtemp()
         if job.get('engine') == 'aster':
-            rc, log, blocks = run_aster(job, tmp)
+            rc, log, blocks, diag = run_aster(job, tmp)
             mx, n = 0.0, 0
             if blocks:
                 d = blocks[-1]['DISP']
@@ -129,6 +141,8 @@ def main():
             ok = rc == 0 and bool(blocks) and mx > 0
             errs = [l.strip() for l in log.splitlines() if '<F>' in l or 'Erreur' in l or 'ERROR' in l]
             res = {'log': log[-20000:], 'rc': rc, 'aster': {'blocks': blocks}, 'maxU': mx, 'nodes': n}
+            if not ok:
+                res['diag'] = diag
             if not ok:
                 res['error'] = (errs[-1] if errs else 'code_aster rc=%d' % rc)[:300]
             open(os.path.join(jd, 'result.enc'), 'wb').write(enc(pw, gzip.compress(json.dumps(res).encode('utf8'))))
