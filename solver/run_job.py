@@ -99,8 +99,14 @@ def run_aster(job, tmp):
     # first Aster error/alarm block with context (the real cause is usually here, not in the tail)
     L = [l for l in log.splitlines() if 'DIAGNOSTIC JOB' not in l]
     dv = [i for i, l in enumerate(L) if re.search(r'erreur d.veloppeur', l)]
+    ex = [i for i, l in enumerate(L) if '<EXCEPTION>' in l]
+    parts = []
+    if ex:  # the box text AFTER the <EXCEPTION> header is the real message
+        parts.append('\n'.join(L[max(0, ex[0] - 1): ex[0] + 18]))
     if dv:  # erreur développeur: the real text sits in the box just BEFORE this line
-        diag['err'] = '\n'.join(L[max(0, dv[0] - 28): dv[0] + 3])[:3000]
+        parts.append('\n'.join(L[max(0, dv[0] - 28): dv[0] + 3]))
+    if parts:
+        diag['err'] = '\n...\n'.join(parts)[:3500]
     else:
         for pat in (r'<[EF]>\s*<', r'<[EFS]>', r'<A>\s*<', r'<A>'):
             idx = [i for i, l in enumerate(L) if re.search(pat, l)]
