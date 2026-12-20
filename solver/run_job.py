@@ -130,6 +130,8 @@ def main():
     pw = ''.join(os.environ.get('SOLVER_KEY', '').split())
     if len(pw) < 8:
         sys.exit('SOLVER_KEY secret is missing or shorter than 8 characters')
+    import hashlib
+    print('KEY FINGERPRINT (compare with the app):', hashlib.sha256(('fp:' + pw).encode()).hexdigest()[:6], 'len', len(pw), flush=True)
     jd = os.path.join(a.data, 'jobs', a.job)
     os.makedirs(jd, exist_ok=True)
     t0 = time.time()
