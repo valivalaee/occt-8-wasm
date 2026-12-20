@@ -96,6 +96,17 @@ def run_aster(job, tmp):
     txt = open(resu, encoding='utf8', errors='replace').read() if os.path.exists(resu) else ''
     blocks = parse_aster(txt, job.get('times'), job.get('tmax'))
     diag = {'files': sorted(os.listdir(tmp)), 'resu_bytes': len(txt), 'resu_head': txt[:1500]}
+    # first Aster error/alarm block with context (the real cause is usually here, not in the tail)
+    L = [l for l in log.splitlines() if 'DIAGNOSTIC JOB' not in l]
+    dv = [i for i, l in enumerate(L) if re.search(r'erreur d.veloppeur', l)]
+    if dv:  # erreur développeur: the real text sits in the box just BEFORE this line
+        diag['err'] = '\n'.join(L[max(0, dv[0] - 28): dv[0] + 3])[:3000]
+    else:
+        for pat in (r'<[EF]>\s*<', r'<[EFS]>', r'<A>\s*<', r'<A>'):
+            idx = [i for i, l in enumerate(L) if re.search(pat, l)]
+            if idx:
+                diag['err'] = '\n'.join(L[max(0, idx[0] - 2): idx[0] + 22])[:2500]
+                break
     return r.returncode, log, blocks, diag
 
 def write_status(jd, **kw):
