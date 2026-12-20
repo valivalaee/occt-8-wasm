@@ -127,7 +127,7 @@ def main():
     a = ap.parse_args()
     if not re.fullmatch(r'[A-Za-z0-9_-]{1,64}', a.job):
         sys.exit('invalid job id')
-    pw = os.environ.get('SOLVER_KEY', '')
+    pw = ''.join(os.environ.get('SOLVER_KEY', '').split())
     if len(pw) < 8:
         sys.exit('SOLVER_KEY secret is missing or shorter than 8 characters')
     jd = os.path.join(a.data, 'jobs', a.job)
