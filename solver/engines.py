@@ -110,6 +110,12 @@ def solve_aster(job, tmp, tag=None):
         mx = max([(v[0]**2 + v[1]**2 + v[2]**2) ** 0.5 for v in d.values()] or [0.0])
     ok = rc == 0 and bool(blocks) and mx > 0
     res = {'log': log[-20000:], 'rc': rc, 'aster': {'blocks': blocks}, 'maxU': mx, 'nodes': n}
+    if job.get('want_resu'):   # dynamic analysis parses the raw tables in the app
+        path = os.path.join(tmp, 'job.resu')
+        if os.path.exists(path):
+            with open(path, encoding='utf8', errors='replace') as f:
+                res['resu'] = f.read()
+        res['aster'] = {'blocks': []}
     summary = {'maxU': mx, 'nodes': n, 'rc': rc, 'engine': 'aster'}
     if not ok:
         errs = [l.strip() for l in log.splitlines() if '<F>' in l or 'Erreur' in l or 'ERROR' in l]
