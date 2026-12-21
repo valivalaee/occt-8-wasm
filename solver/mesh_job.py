@@ -97,7 +97,7 @@ def sif(q,nn,keys,areas):
     if cur: S.append('Equation = Current\n Procedure = "StatCurrentSolve" "StatCurrentSolver"\n Variable = Potential\n Calculate Joule Heating = True\n '+lin(1))
     if heat: S.append('Equation = Heat Equation\n Procedure = "HeatSolve" "HeatSolver"\n Variable = Temperature\n '+lin(0))
     if st: S.append('Equation = Linear elasticity\n Procedure = "StressSolve" "StressSolver"\n Variable = -dofs 3 Displacement\n Calculate Stresses = True\n '+lin(1))
-    o=['Header\n Mesh DB "." "p"\nEnd','Simulation\n Coordinate System = Cartesian 3D\n '+('Simulation Type = Transient\n Timestepping Method = BDF\n BDF Order = 1\n Timestep Intervals = '+str(n_t)+'\n Timestep Sizes = '+str(q['dur']/n_t)+'\n Output Intervals = 1' if n_t>1 else 'Simulation Type = Steady')+'\n Steady State Max Iterations = 1\n Post File = "case.vtu"\nEnd',
+    o=['Header\n Mesh DB "." "p"\nEnd','Simulation\n Coordinate System = Cartesian 3D\n '+('Simulation Type = Transient\n Timestepping Method = BDF\n BDF Order = 1\n Timestep Intervals = '+str(n_t)+'\n Timestep Sizes = '+str(q['dur']/n_t)+'\n Output Intervals = 1' if n_t>1 else 'Simulation Type = Steady')+'\n Steady State Max Iterations = 1\n Post File = "case.vtu"\n Ascii Output = True\nEnd',
        ]
     for e,isfl in ((1,False),(2,True)):
         a=[str(i+1) for i,s in enumerate(S) if (('Navier' in s or 'Heat Equation' in s) if isfl else 'Navier' not in s)]
@@ -142,14 +142,29 @@ def sif(q,nn,keys,areas):
 FIELDS=(('T','temperature',1,1),('P','potential',1,1),('U','displacement',1000,3),('S','vonmises',1e-6,1),('W','velocity',1,3),('Pa','pressure',1,1))
 
 def read_vtu(fn):
-    # Elmer ascii VTU. Only the fields we use are read, each checked against the node count:
+    # Elmer VTU, ascii or appended raw binary (its default for "Post File").
+    # Only the fields we use are read, each checked against the node count:
     # an unused array of the wrong length (Elmer wrote stress_xz with 3x values) must not fail the job.
-    root=ET.parse(fn).getroot()
+    data=open(fn,'rb').read(); raw=None
+    i=data.find(b'<AppendedData')
+    if i>=0:
+        j=data.index(b'>',i); assert b'encoding="raw"' in data[i:j],f'{fn}: unknown appended encoding'
+        raw=data[data.index(b'_',j)+1:]; data=data[:i]+b'</VTKFile>'
+    root=ET.fromstring(data)
+    order='>' if root.get('byte_order')=='BigEndian' else '<'
+    TYPES={'Float32':'f4','Float64':'f8','Int32':'i4','Int64':'i8','UInt32':'u4','UInt64':'u8','UInt8':'u1','Int8':'i1'}
+    htype=np.dtype(order+TYPES[root.get('header_type','UInt32')])
+    assert not root.get('compressor'),f'{fn}: compressed result file'
     pieces=root.findall('.//Piece'); assert len(pieces)==1,f'{fn}: expected one piece, got {len(pieces)}'
     pc=pieces[0]; nn=int(pc.get('NumberOfPoints'))
     def arr(a,dtype=float):
-        assert a.get('format','ascii')=='ascii',f'{fn}: result file is not ascii'
-        return np.array((a.text or '').split(),dtype=dtype)
+        fmt=a.get('format','ascii')
+        if fmt=='ascii': return np.array((a.text or '').split(),dtype=dtype)
+        assert fmt=='appended' and raw is not None,f'{fn}: unsupported data format {fmt}'
+        o=int(a.get('offset')); n=int(np.frombuffer(raw,htype,1,o)[0])
+        t=np.dtype(order+TYPES[a.get('type')])
+        assert n%t.itemsize==0 and o+htype.itemsize+n<=len(raw),f'{fn}: array {a.get("Name")} is truncated'
+        return np.frombuffer(raw,t,n//t.itemsize,o+htype.itemsize).astype(dtype)
     P=arr(pc.find('Points/DataArray')); assert P.size==3*nn,f'{fn}: points {P.size}, nodes {nn}'
     cells={a.get('Name'):a for a in pc.findall('Cells/DataArray')}
     con,off,typ=(arr(cells[k],int) for k in ('connectivity','offsets','types'))
