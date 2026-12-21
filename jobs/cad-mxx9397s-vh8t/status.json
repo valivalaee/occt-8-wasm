@@ -1,0 +1,1 @@
+{"state": "failed", "rc": 1, "error": "ValueError: len(points) = 6223, but len(point_data[\"stress_xz\"]) = 18669", "secs": 5.9}
