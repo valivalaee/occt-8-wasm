@@ -1,5 +1,6 @@
 import os,re,json,gzip,time,hashlib,subprocess,tempfile,traceback
-import numpy as np, gmsh, meshio
+import numpy as np, gmsh
+import xml.etree.ElementTree as ET
 from scipy.spatial import cKDTree
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
@@ -138,6 +139,32 @@ def sif(q,nn,keys,areas):
         o.append(f'Boundary Condition {k+1}\n Target Boundaries(1) = {k+1}\n'+''.join(f' {a} = {x}\n' for a,x in L.items())+'End')
     return '\n'.join(o)+'\n'
 
+FIELDS=(('T','temperature',1,1),('P','potential',1,1),('U','displacement',1000,3),('S','vonmises',1e-6,1),('W','velocity',1,3),('Pa','pressure',1,1))
+
+def read_vtu(fn):
+    # Elmer ascii VTU. Only the fields we use are read, each checked against the node count:
+    # an unused array of the wrong length (Elmer wrote stress_xz with 3x values) must not fail the job.
+    root=ET.parse(fn).getroot()
+    pieces=root.findall('.//Piece'); assert len(pieces)==1,f'{fn}: expected one piece, got {len(pieces)}'
+    pc=pieces[0]; nn=int(pc.get('NumberOfPoints'))
+    def arr(a,dtype=float):
+        assert a.get('format','ascii')=='ascii',f'{fn}: result file is not ascii'
+        return np.array((a.text or '').split(),dtype=dtype)
+    P=arr(pc.find('Points/DataArray')); assert P.size==3*nn,f'{fn}: points {P.size}, nodes {nn}'
+    cells={a.get('Name'):a for a in pc.findall('Cells/DataArray')}
+    con,off,typ=(arr(cells[k],int) for k in ('connectivity','offsets','types'))
+    start=np.concatenate(([0],off[:-1]))[np.isin(typ,(10,24))]; assert len(start),f'{fn}: no tetrahedra'
+    f={}; bad=[]; found={}
+    for a in pc.findall('PointData/DataArray'): found.setdefault((a.get('Name') or '').lower(),a)
+    for key,name,_,nc in FIELDS:
+        k=next((k for k in found if name in k),None)
+        if k is None: continue
+        x=arr(found[k]); c=int(found[k].get('NumberOfComponents',1))
+        if c<nc or x.size!=c*nn: bad.append(f'{k}: {x.size} values, {c} components'); continue
+        f[k]=x.reshape(nn,c) if nc>1 else x.reshape(nn,c)[:,0]
+    assert not bad,f'{fn}: broken result arrays for {nn} nodes: '+'; '.join(bad)
+    return P.reshape(nn,3),con[start[:,None]+np.arange(4)],f
+
 def run(cmd):
     r=subprocess.run(cmd,capture_output=True,text=True); log.append((r.stdout+r.stderr)[-3000:])
     assert r.returncode==0,cmd[0]+' failed'
@@ -156,17 +183,16 @@ try:
         files=sorted(glob.glob('**/case*.vtu',recursive=True)); assert files,'no result file'
         frames=[]
         for fn in files:
-            m=meshio.read(fn)
+            points,T,f=read_vtu(fn)
             if not frames:
-                T=np.vstack([c.data[:,:4] for c in m.cells if c.type.startswith('tetra')])
-                used,inv=np.unique(T,return_inverse=True); P=m.points[used]*1000
+                used,inv=np.unique(T,return_inverse=True); P=points[used]*1000
                 out['p']=P.round(5).ravel().tolist(); out['t']=inv.ravel().tolist()
                 out['f']=cKDTree(P).query(V)[1][F].ravel().tolist()
-            f={k.lower():v for k,v in m.point_data.items()}; r={}
-            for key,name,scale in (('T','temperature',1),('P','potential',1),('U','displacement',1000),('S','vonmises',1e-6),('W','velocity',1),('Pa','pressure',1)):
+            r={}
+            for key,name,scale,nc in FIELDS:
                 k=next((k for k in f if name in k),None)
                 if k:
-                    x=f[k]; x=np.linalg.norm(x,axis=1) if key in 'UW' else x.ravel()
+                    x=np.linalg.norm(f[k],axis=1) if nc>1 else f[k]
                     r[key]=[float(f'{v:.5g}') for v in x[used]*scale]
             frames.append(r)
         out['frames']=frames
