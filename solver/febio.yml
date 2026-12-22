@@ -1,0 +1,73 @@
+name: FEBio
+on:
+  workflow_dispatch:
+    inputs:
+      job:
+        description: 'job id'
+        required: true
+permissions:
+  contents: write
+concurrency:
+  group: febio-${{ github.event.inputs.job }}
+env:
+  FEBIO_SHA: 3a6a8c1328167727c8f002e3557c329deed05137
+jobs:
+  solve:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 345
+    env:
+      JOB_ID: ${{ github.event.inputs.job }}
+      SOLVER_KEY: ${{ secrets.SOLVER_KEY }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: restore FEBio
+        id: febio
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            /home/runner/febio-build/bin
+            /home/runner/febio-build/lib
+          key: febio-u2404-${{ env.FEBIO_SHA }}
+      - name: install tools
+        run: |
+          sudo apt-get update -y
+          sudo apt-get install -y python3-cryptography cmake ninja-build g++ zlib1g-dev
+      - name: build FEBio (first time only)
+        if: steps.febio.outputs.cache-hit != 'true'
+        run: |
+          git init -q "$HOME/febio-src" && cd "$HOME/febio-src"
+          git fetch -q --depth 1 https://github.com/febiosoftware/FEBio "$FEBIO_SHA"
+          git checkout -q FETCH_HEAD
+          cmake -S . -B "$HOME/febio-build" -G Ninja -DCMAKE_BUILD_TYPE=Release -DUSE_MKL=OFF -DUSE_STATIC_STDLIBS=OFF \
+            -DCMAKE_EXE_LINKER_FLAGS=-fopenmp -DCMAKE_SHARED_LINKER_FLAGS=-fopenmp
+          ninja -C "$HOME/febio-build" -j "$(nproc)"
+      - name: save FEBio
+        if: steps.febio.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            /home/runner/febio-build/bin
+            /home/runner/febio-build/lib
+          key: febio-u2404-${{ env.FEBIO_SHA }}
+      - name: data branch
+        run: |
+          URL="https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git"
+          if git ls-remote --exit-code --heads "$URL" solver-data >/dev/null 2>&1; then
+            git clone --depth 1 --branch solver-data "$URL" data
+          else
+            mkdir data && cd data && git init -q -b solver-data && git remote add origin "$URL"
+          fi
+      - name: solve
+        run: |
+          export FEBIO="$HOME/febio-build/bin/febio4" LD_LIBRARY_PATH="$HOME/febio-build/lib"
+          python3 solver/febio_job.py --job "$JOB_ID" --data data
+      - name: save result
+        if: always()
+        run: |
+          cd data
+          git config user.name "solver-bot"
+          git config user.email "solver-bot@users.noreply.github.com"
+          git add -A
+          git diff --cached --quiet && exit 0
+          git commit -q -m "job $JOB_ID"
+          for i in 1 2 3; do git push origin solver-data && break || (git pull --rebase origin solver-data; sleep 3); done
