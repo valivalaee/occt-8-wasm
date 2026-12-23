@@ -659,30 +659,123 @@ def traction(P,T,u,p,mu,tris):
         out.append(p[list(tri)].mean()*n-mu*(G+G.T)@n)
     return np.array(out)
 
-def fluid_mesh(X,tris,tags,h):
-    # new volume mesh inside the (deformed) surface triangulation; returns nodes of the surface unchanged
-    ids=sorted({n for t in tris for n in t}); ix={n:i+1 for i,n in enumerate(ids)}
-    o=['$MeshFormat','2.2 0 8','$EndMeshFormat','$Nodes',str(len(ids))]+[f'{ix[n]} '+' '.join(f'{v:.12g}' for v in X[n]) for n in ids]
-    o+=['$EndNodes','$Elements',str(len(tris))]+[f'{i+1} 2 2 {g} {g} '+' '.join(str(ix[n]) for n in t) for i,(t,g) in enumerate(zip(tris,tags))]+['$EndElements']
-    open('s.msh','w').write('\n'.join(o)+'\n')
-    # connected shells: the largest is the outer one, the others are holes
+def shells(tris):
+    # connected component of every surface triangle
     root={}
     def find(a):
         while root.setdefault(a,a)!=a: root[a]=root[root[a]]; a=root[a]
         return a
     for a,b,c in tris: root[find(a)]=find(b); root[find(c)]=find(b)
+    return [find(t[0]) for t in tris]
+
+def volumes(X,tris,shell):
+    # nesting of closed shells -> [[outer, hole, ...], ...]
+    T=np.array(tris); S=np.array(shell); names=sorted(set(shell))
+    def inside(p,k):   # ray crossing parity (independent of triangle orientation); skewed ray avoids edges
+        D=np.array([0.5718,0.6123,0.5467]); a,b,c=(X[T[S==k][:,i]] for i in range(3))
+        e1=b-a; e2=c-a; h=np.cross(D,e2); det=(e1*h).sum(1); ok=np.abs(det)>1e-12
+        t=p-a[ok]; e1,e2,h,det=e1[ok],e2[ok],h[ok],det[ok]
+        u=(t*h).sum(1)/det; q=np.cross(t,e1); v=(q@D)/det; dist=(e2*q).sum(1)/det
+        return int(((u>=0)&(v>=0)&(u+v<=1)&(dist>0)).sum())%2==1
+    up={k:[j for j in names if j!=k and inside(X[T[S==k][0,0]],j)] for k in names}
+    return [[k]+[j for j in names if k in up[j] and len(up[j])==len(up[k])+1] for k in names if len(up[k])%2==0]
+
+def wall_space(X,walls):
+    # for every wall node, the directions it may move in without leaving the wall:
+    # 2 on a face, 1 along a sharp edge, 0 at a corner
+    N={}
+    for t in walls:
+        n=area_vec(X[list(t)]); n=n/max(np.linalg.norm(n),1e-30)
+        for v in t: N.setdefault(int(v),[]).append(n)
+    out={}
+    for v,ns in N.items():
+        cl=[]
+        for n in ns:
+            for c in cl:
+                if n@c[0]>0.82*np.linalg.norm(c[0]): c[0]=c[0]+n; break   # within ~35 degrees: same face
+            else: cl.append([n.copy()])
+        M=np.array([c[0]/np.linalg.norm(c[0]) for c in cl])
+        _,sv,Vt=np.linalg.svd(M); rank=int((sv>0.2).sum())
+        out[v]=(Vt[rank:].T, Vt[0] if rank==1 else None)
+    return out
+
+def morph_walls(X0,tris,inter,dI):
+    # move the whole fluid surface: interface nodes follow the solid (kept on the wall plane where they
+    # touch a wall), all other wall nodes slide on the wall by harmonic smoothing, in small sub-steps
+    from scipy import sparse
+    from scipy.sparse.linalg import spsolve
+    key={frozenset(int(v) for v in t) for t in inter}
+    walls=[t for t in tris if frozenset(int(v) for v in t) not in key]
+    ids=np.array(sorted({int(v) for t in tris for v in t})); ix={v:i for i,v in enumerate(ids)}
+    T=np.array([[ix[int(v)] for v in t] for t in tris]); n=len(ids)
+    E=np.unique(np.sort(T[:,[0,1,1,2,2,0]].reshape(-1,2),axis=1),axis=0)
+    inodes={int(v) for t in inter for v in t}
+    space=wall_space(X0,walls)
+    step=0.35*np.median(np.linalg.norm(X0[ids[E[:,0]]]-X0[ids[E[:,1]]],axis=1))
+    far=max(np.linalg.norm(dI[v]) for v in inodes)
+    nsub=int(min(40,max(1,np.ceil(far/step))))
+    X=X0.copy()
+    for k in range(nsub):
+        space=wall_space(X,walls)
+        rows=[]; cols=[]; val=[]; nfree=0; uD=np.zeros((n,3))
+        for i,v in enumerate(ids):
+            v=int(v)
+            if v in inodes:
+                du=(X0[v]+dI[v]*(k+1)/nsub)-X[v]
+                if v in space: B=space[v][0]; du=B@(B.T@du)
+                uD[i]=du; continue
+            B=space[v][0] if v in space else np.eye(3)
+            for c in range(B.shape[1]):
+                for a in range(3): rows.append(3*i+a); cols.append(nfree); val.append(B[a,c])
+                nfree+=1
+        P=X[ids]; w=1/np.maximum(((P[E[:,0]]-P[E[:,1]])**2).sum(1),1e-12)
+        i,j=E[:,0],E[:,1]
+        L=sparse.coo_matrix((np.r_[w,w,-w,-w],(np.r_[i,j,i,j],np.r_[i,j,j,i])),shape=(n,n)).tocsr()
+        u=uD.copy()
+        if nfree:
+            K=sparse.kron(L,sparse.identity(3),format='csr')
+            Q=sparse.csr_matrix((val,(rows,cols)),shape=(3*n,nfree))
+            x=spsolve((Q.T@K@Q+1e-12*w.max()*sparse.identity(nfree)).tocsc(),-(Q.T@(K@uD.ravel())))
+            u+=(Q@np.atleast_1d(x)).reshape(n,3)
+        X[ids]+=u
+    # curved walls: bring sliding nodes back onto the original surface
+    W=np.array([[int(v) for v in t] for t in walls]); C=X0[W].mean(1); tree=cKDTree(C)
+    A=np.cross(X0[W[:,1]]-X0[W[:,0]],X0[W[:,2]]-X0[W[:,0]]); A/=np.maximum(np.linalg.norm(A,axis=1),1e-30)[:,None]
+    for v,(B,nv) in wall_space(X,walls).items():
+        if v in inodes or nv is None or np.allclose(X[v],X0[v]): continue
+        _,near_=tree.query(X[v],k=min(12,len(W)))
+        for t in np.atleast_1d(near_):
+            p,q,r=X0[W[t]]; m=A[t]
+            if abs(m@nv)<0.82: continue
+            y=X[v]-((X[v]-p)@m)*m
+            s=[np.cross(b-a,y-a)@m for a,b in ((p,q),(q,r),(r,p))]
+            if min(s)>=-1e-9: X[v]=y; break
+    return X
+
+def folded(X0,X,tris):
+    # number of surface triangles that collapsed or turned over
+    T=np.array([[int(v) for v in t] for t in tris])
+    a=np.cross(X0[T[:,1]]-X0[T[:,0]],X0[T[:,2]]-X0[T[:,0]]); b=np.cross(X[T[:,1]]-X[T[:,0]],X[T[:,2]]-X[T[:,0]])
+    la=np.linalg.norm(a,axis=1); lb=np.linalg.norm(b,axis=1)
+    return int(((lb<0.02*la)|((a*b).sum(1)<-0.2*la*lb)).sum())
+
+def fluid_mesh(X,tris,tags,h):
+    # new volume mesh inside the (deformed) surface triangulation; returns nodes of the surface unchanged
+    ids=sorted({n for t in tris for n in t}); ix={n:i+1 for i,n in enumerate(ids)}
+    # one gmsh surface per (connected shell, boundary group): a shell may be a hole or a second fluid region
+    shell=shells(tris); ent={}
+    for k,g in zip(shell,tags): ent.setdefault((k,g),len(ent)+1)
+    elem=[ent[(k,g)] for k,g in zip(shell,tags)]
+    o=['$MeshFormat','2.2 0 8','$EndMeshFormat','$Nodes',str(len(ids))]+[f'{ix[n]} '+' '.join(f'{v:.12g}' for v in X[n]) for n in ids]
+    o+=['$EndNodes','$Elements',str(len(tris))]+[f'{i+1} 2 2 {g} {e} '+' '.join(str(ix[n]) for n in t) for i,(t,g,e) in enumerate(zip(tris,tags,elem))]+['$EndElements']
+    open('s.msh','w').write('\n'.join(o)+'\n')
     gmsh.initialize(); gmsh.merge('s.msh')
-    surf=[s for _,s in gmsh.model.getEntities(2)]
-    shell={}
-    for s,g in ((s,s) for s in surf):
-        n=next(t for t,tg in zip(tris,tags) if tg==g)[0]; shell.setdefault(find(n),[]).append(s)
-    size=lambda r:np.prod(np.ptp([X[n] for n in ids if find(n)==r],axis=0)+1e-9)
-    order=sorted(shell,key=size,reverse=True)
-    gmsh.model.geo.addVolume([gmsh.model.geo.addSurfaceLoop(shell[r]) for r in order],1)
+    loop={k:gmsh.model.geo.addSurfaceLoop([e for (j,_),e in ent.items() if j==k]) for k in set(shell)}
+    vols=[gmsh.model.geo.addVolume([loop[k] for k in v]) for v in volumes(X,tris,shell)]
     gmsh.model.geo.synchronize()
     gmsh.model.removePhysicalGroups()   # groups read from s.msh would clash with the same tags below
-    gmsh.model.addPhysicalGroup(3,[1],1)
-    for g in sorted(set(tags)): gmsh.model.addPhysicalGroup(2,[g],g)
+    gmsh.model.addPhysicalGroup(3,vols,1)
+    for g in sorted(set(tags)): gmsh.model.addPhysicalGroup(2,[e for (_,j),e in ent.items() if j==g],g)
     gmsh.option.setNumber('Mesh.MeshSizeMax',h); gmsh.option.setNumber('Mesh.MshFileVersion',2.2)
     gmsh.model.mesh.generate(3); gmsh.write('p.msh'); gmsh.finalize()
 
@@ -729,9 +822,19 @@ def solve_fsi_remesh(q,M):
     Ms={'pos':M['pos'],'tets':[M['tets'][i] for i in so],'faces':[M['faces'][n] for n in sb]}
     mu=float(mats[fl[0]].get('mu',0.001))
     d=np.zeros_like(X0); om=0.5; prev=None; conv=False; res=0
-    for it in range(1,31):
-        X=X0+d
-        P,T,f,st=flow_solve(qf,X,tris,tags,areas)
+    good=d; cuts=0; it=0
+    while it<40:
+        X=morph_walls(X0,tris,inter,d)
+        try:
+            assert not folded(X0,X,tris),'the wall mesh folds over'
+            P,T,f,st=flow_solve(qf,X,tris,tags,areas)
+        except Exception as e:
+            # the step was too large for the mesh: go half way back to the last shape that worked
+            try: gmsh.finalize()
+            except Exception: pass
+            assert it and cuts<6,f'the fluid mesh cannot follow the deformation (the solid probably touches a wall or closes the passage): {e}'
+            cuts+=1; d=good+0.5*(d-good); om*=0.5; log.append(f'FSI step cut {cuts}: {e}'); continue
+        good=d; cuts=0; it+=1
         tree=cKDTree(P); wid=tree.query(X[np.array(inter)]*0.001)[1]
         F=traction(P,T,f['velocity'],f['pressure'],mu,[tuple(int(v) for v in r) for r in wid])
         load={}
@@ -817,7 +920,16 @@ def t_fsi():
     u=max(r['frames'][0]['U'])
     return 0<u<10 and not any('converged' in w for w in r['warn']), f"Umax={u:.4g} mm, iterations={r['stats']['remesh']}; {r['warn']}"
 
-TESTS=(('waveguide S-parameters',t_wave),('iron saturation',t_sat),('eddy current + heat',t_eddy),('FSI remeshing',t_fsi))
+def t_fsi_large():
+    flap=lambda o:o.addBox(48,0,0,4,12,10)
+    fluid=brep(lambda o:o.cut([(3,o.addBox(0,0,0,100,20,10))],[(3,flap(o))]))
+    bcs=[{'type':'inlet','v':[0.02],'faces':[pts((0,10,5),(0,5,0),(0,0,3))]},{'type':'outlet','v':[0],'faces':[pts((100,10,5),(0,5,0),(0,0,3))]},
+         {'type':'fix','v':[],'faces':[pts((50,0,5),(1,0,0),(0,0,3))]},{'type':'force','v':[0.5,0,0],'faces':[pts((48,6,5),(0,3,0),(0,0,3))]}]
+    r=solve(tjob([fluid,brep(flap)],[tmat(fl=1,rho=1000),tmat(E=0.5,rho=1100)],bcs,h=2.5,fsi2=True,remesh=True))
+    u=max(r['frames'][0]['U'])
+    return 1.5<u<9 and not any('converged' in w for w in r['warn']), f"Umax={u:.4g} mm (element 2.5 mm), iterations={r['stats']['remesh']}; {r['warn']}"
+
+TESTS=(('large deformation FSI',t_fsi_large),('waveguide S-parameters',t_wave),('iron saturation',t_sat),('eddy current + heat',t_eddy),('FSI remeshing',t_fsi))
 
 def selftest():
     rep=[]; home=os.getcwd()
