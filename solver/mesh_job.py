@@ -785,7 +785,8 @@ def flow_solve(q,X,tris,tags,areas):
     run(['ElmerGrid','14','2','p.msh','-out','p','-scale','0.001','0.001','0.001'])
     B=q['bcs']; st={}
     keys=[(n,) for n in range(len(B))]+[(len(B),)]
-    open('case.sif','w').write(sif(q,10**5 if len(X)>20000 else 0,keys,areas,st))
+    nn=int(open('p/mesh.header').readline().split()[0])   # size of the fluid mesh only: direct solver while it is small
+    open('case.sif','w').write(sif(q,nn,keys,areas,st))
     import glob
     for fn in glob.glob('**/case*.vtu',recursive=True): os.remove(fn)
     log_=run(['ElmerSolver','case.sif'])
@@ -847,7 +848,7 @@ def solve_fsi_remesh(q,M):
         new=np.zeros_like(X0)
         for n,v in U.items(): new[n]=v[:3]
         r=(new-d)[inodes]; res=np.abs(r).max()/max(np.abs(new).max(),1e-3*float(q['h']))
-        log.append(f'FSI iteration {it}: residual {res:.2e}')
+        log.append(f'FSI iteration {it}: residual {res:.2e}'); print(log[-1],time.strftime('%H:%M:%S'),flush=True)
         if res<5e-3: conv=True; break
         if prev is not None:     # Aitken relaxation
             dr=(r-prev).ravel(); om=float(np.clip(-om*(prev.ravel()@dr)/max(dr@dr,1e-30),0.05,1.0))
@@ -934,7 +935,7 @@ TESTS=(('large deformation FSI',t_fsi_large),('waveguide S-parameters',t_wave),(
 def selftest():
     rep=[]; home=os.getcwd()
     for name,fn in TESTS:
-        del log[:]; os.chdir(tempfile.mkdtemp()); t0=time.time()
+        del log[:]; os.chdir(tempfile.mkdtemp()); t0=time.time(); print('TEST',name,time.strftime('%H:%M:%S'),flush=True)
         try: ok,info=fn(); rep.append(f"{'PASS' if ok else 'CHECK'} {name} ({time.time()-t0:.0f}s): {info}")
         except Exception as e:
             try: gmsh.finalize()
