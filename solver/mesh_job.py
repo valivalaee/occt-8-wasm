@@ -403,15 +403,16 @@ def sif(q,nn,keys,areas,st_out=None,nif=0,ports=None):
     if two: S.append('Equation = Mesh Update\n Procedure = "MeshSolve" "MeshSolver"\n '+('Compute Mesh Velocity = True\n ' if n_t>1 else '')+linsys(nn)+cv)
     o=['Header\n Mesh DB "." "p"\nEnd','Simulation\n Coordinate System = Cartesian 3D\n '+('Simulation Type = Transient\n Timestepping Method = BDF\n BDF Order = 1\n Timestep Intervals = '+str(n_t)+'\n Timestep Sizes = '+str(q['dur']/n_t)+'\n Output Intervals = 1' if n_t>1 else 'Simulation Type = Steady')+f'\n Steady State Max Iterations = {200 if turb else 40 if two else 1}\n Steady State Min Iterations = {2 if coupled else 1}\n Post File = "case.vtu"\n Ascii Output = True\nEnd',
        ]
-    for e,isfl in ((1,False),(2,True)):
+    # Elmer needs equations numbered 1..N without gaps (a fluid-only model has just Equation 1)
+    eq={k:e for e,k in enumerate(sorted(set(fl)),1)}
+    for isfl,e in eq.items():
         FLU=('Navier','Heat Equation','Distance','SST K-Omega','Mesh Update')
         a=[str(i+1) for i,s in enumerate(S) if (any(x in s for x in FLU) if isfl else not any(x in s for x in FLU if x!='Heat Equation'))]
-        if isfl not in fl: continue
         assert a,'a solid part has no physics; select only the fluid part'
         o.append(f'Equation {e}\n Active Solvers({len(a)}) = {" ".join(a)}\n'+(' Convection = Computed\n' if isfl else '')+'End')
     if cur: o.append('Body Force 1\n Joule Heat = Logical True\nEnd')
     for i,m in enumerate(q['mats']):
-        o.append(f'Body {i+1}\n Target Bodies(1) = {i+1}\n Equation = {2 if fl[i] else 1}\n Material = {i+1}\n'+(' Body Force = 1\n' if cur and not fl[i] else '')+'End')
+        o.append(f'Body {i+1}\n Target Bodies(1) = {i+1}\n Equation = {eq[fl[i]]}\n Material = {i+1}\n'+(' Body Force = 1\n' if cur and not fl[i] else '')+'End')
         M=f"Material {i+1}\n Density = {m['rho']}\n Heat Conductivity = {m['k']}\n Electric Conductivity = {m['sig']}\n Youngs Modulus = {m['E']*1e6}\n Poisson Ratio = {m['nu']}\n"
         M+=f" Viscosity = {m.get('mu',0.001)}\n Heat Capacity = {m.get('cp',460)}\n"
         if turb and fl[i]: M+=' Viscosity Model = sst k-omega\n'
@@ -679,6 +680,7 @@ def fluid_mesh(X,tris,tags,h):
     order=sorted(shell,key=size,reverse=True)
     gmsh.model.geo.addVolume([gmsh.model.geo.addSurfaceLoop(shell[r]) for r in order],1)
     gmsh.model.geo.synchronize()
+    gmsh.model.removePhysicalGroups()   # groups read from s.msh would clash with the same tags below
     gmsh.model.addPhysicalGroup(3,[1],1)
     for g in sorted(set(tags)): gmsh.model.addPhysicalGroup(2,[g],g)
     gmsh.option.setNumber('Mesh.MeshSizeMax',h); gmsh.option.setNumber('Mesh.MshFileVersion',2.2)
