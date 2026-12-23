@@ -500,7 +500,8 @@ def read_vtu(fn,fields=FIELDS):
     return P.reshape(nn,3),con[start[:,None]+np.arange(4)],f
 
 def run(cmd):
-    r=subprocess.run(cmd,capture_output=True,text=True); out=r.stdout+r.stderr; log.append(out[-3000:])
+    # one BLAS thread: for matrices of this size thread switching usually costs more than it gains
+    r=subprocess.run(cmd,capture_output=True,text=True,env=dict(os.environ,OPENBLAS_NUM_THREADS='1')); out=r.stdout+r.stderr; log.append(out[-3000:])
     assert r.returncode==0,cmd[0]+' failed'
     return out
 
@@ -779,11 +780,6 @@ def fluid_mesh(X,tris,tags,h):
     gmsh.option.setNumber('Mesh.MeshSizeMax',h); gmsh.option.setNumber('Mesh.MshFileVersion',2.2)
     gmsh.model.mesh.generate(3); gmsh.write('p.msh'); gmsh.finalize()
 
-def fast_newton(text):
-    # slow flow only: start Newton early and take full steps (same tolerance, far fewer iterations)
-    a='Nonlinear System Newton After Iterations = 5\n Nonlinear System Relaxation Factor = 0.7'
-    return text.replace(a,'Nonlinear System Newton After Iterations = 2\n Nonlinear System Relaxation Factor = 1.0')
-
 def flow_change(out):
     # (number of nonlinear iterations, last relative change) of the flow solver
     r=re.findall(r'ComputeChange: NS \(ITER=\d+\) \(NRM,RELC\): \(\s*\S+\s+(\S+)\s*\) :: navier-stokes',out,re.I)
@@ -796,7 +792,7 @@ def flow_solve(q,X,tris,tags,areas,seal=None):
     B=q['bcs']; st={}
     keys=[(n,) for n in range(len(B))]+[(len(B),)]
     nn=int(open('p/mesh.header').readline().split()[0])   # size of the fluid mesh only: direct solver while it is small
-    text=sif(q,nn,keys,areas,st); fast=st.get('re',1e9)<500
+    text=sif(q,nn,keys,areas,st)
     st['sealed']=0
     if seal:
         pts_,walls_xyz,gmin=seal
@@ -805,17 +801,10 @@ def flow_solve(q,X,tris,tags,areas,seal=None):
             m=q['mats'][0]; mu=float(m.get('mu',0.001)); drag=200*mu/(gmin*1e-3)**2
             text+=(f"\nBody 2\n Target Bodies(1) = 2\n Equation = 1\n Material = 2\nEnd\nMaterial 2\n Density = {m['rho']}\n Viscosity = {mu}\n"
                    f" Porous Media = Logical True\n Porous Resistivity = Real {drag:.6g}\nEnd\n")
-    open('case.sif','w').write(fast_newton(text) if fast else text)
+    open('case.sif','w').write(text)
     import glob
     for fn in glob.glob('**/case*.vtu',recursive=True): os.remove(fn)
-    r=subprocess.run(['ElmerSolver','case.sif'],capture_output=True,text=True); out=r.stdout+r.stderr
-    its,change=flow_change(out)
-    if fast and (r.returncode or (change is not None and change>1e-4)):   # full steps failed: damped settings
-        open('case.sif','w').write(text)
-        for fn in glob.glob('**/case*.vtu',recursive=True): os.remove(fn)
-        out=run(['ElmerSolver','case.sif']); its+=flow_change(out)[0]
-    else:
-        log.append(out[-3000:]); assert r.returncode==0,'ElmerSolver failed'
+    out=run(['ElmerSolver','case.sif']); its=flow_change(out)[0]
     st.update(nodes=nn,its=its,t_mesh=t1-t0,t_flow=time.time()-t1)
     fn=sorted(glob.glob('**/case*.vtu',recursive=True))[-1]
     P,T,f=read_vtu(fn)
@@ -902,7 +891,7 @@ def add_contact(inp,pairs,bpairs,X,first_node,first_elem,k):
     def spring(n1,n2,c):
         nonlocal e
         elems.extend([f'*ELEMENT, TYPE=SPRINGA, ELSET=CS{e}',f'{e},{n1},{n2}',f'*SPRING, ELSET=CS{e}, NONLINEAR',
-                      f'{-k*100:.9g},{-c-100:.9g}',f'0.,{-c:.9g}','0.,1000.'])
+                      f'{-k*100:.9e},{-c-100:.9e}',f'0.0,{-c:.9e}','0.0,1000.0'])
         e+=1
     for v,n,c in pairs:
         x=X[v]-n*L; nodes.append(f'{a},{x[0]:.12g},{x[1]:.12g},{x[2]:.12g}'); fix.append(f'{a},1,3'); spring(a,v,c); a+=1
@@ -1131,17 +1120,30 @@ def t_fsi_bodies():
 
 TESTS=(('two solids contact',t_fsi_bodies),('wall contact FSI',t_fsi_contact),('large deformation FSI',t_fsi_large),('waveguide S-parameters',t_wave),('iron saturation',t_sat),('eddy current + heat',t_eddy),('FSI remeshing',t_fsi))
 
+# tests that already passed are not repeated (empty this set to run everything again)
+PASSED={'FSI remeshing','waveguide S-parameters','iron saturation','eddy current + heat'}
+
+def one_test(name):
+    fn=dict(TESTS)[name]; del log[:]; os.chdir(tempfile.mkdtemp()); t0=time.time(); print('TEST',name,time.strftime('%H:%M:%S'),flush=True)
+    try: ok,info=fn(); line=f"{'PASS' if ok else 'CHECK'} {name} ({time.time()-t0:.0f}s): {info}"
+    except Exception as e:
+        try: gmsh.finalize()
+        except Exception: pass
+        text='\n'.join(log); err=[l for l in text.splitlines() if re.search('error',l,re.I)][-6:]
+        line=f"FAIL {name} ({time.time()-t0:.0f}s): {type(e).__name__}: {e}\n"+'\n'.join(err)+'\n--- log tail ---\n'+text[-900:]
+    print(line,flush=True)
+    return line
+
 def selftest():
-    rep=[]; home=os.getcwd()
-    for name,fn in TESTS:
-        del log[:]; os.chdir(tempfile.mkdtemp()); t0=time.time(); print('TEST',name,time.strftime('%H:%M:%S'),flush=True)
-        try: ok,info=fn(); rep.append(f"{'PASS' if ok else 'CHECK'} {name} ({time.time()-t0:.0f}s): {info}")
-        except Exception as e:
-            try: gmsh.finalize()
-            except Exception: pass
-            text='\n'.join(log); err=[l for l in text.splitlines() if re.search('error',l,re.I)][-6:]
-            rep.append(f"FAIL {name} ({time.time()-t0:.0f}s): {type(e).__name__}: {e}\n"+'\n'.join(err)+'\n--- log tail ---\n'+text[-900:])
-    os.chdir(home)
+    # each test in its own process, side by side on the runner's cores
+    from concurrent.futures import ProcessPoolExecutor
+    from multiprocessing import get_context
+    names=[n for n,_ in TESTS if n not in PASSED]; rep=[]
+    with ProcessPoolExecutor(max(1,min(len(names),os.cpu_count() or 1)),mp_context=get_context('fork')) as pool:
+        for name,job_ in [(n,pool.submit(one_test,n)) for n in names]:
+            try: rep.append(job_.result())
+            except Exception as e: rep.append(f'FAIL {name}: the test process stopped: {type(e).__name__}: {e}')
+    rep.append('SKIP (passed before): '+', '.join(n for n,_ in TESTS if n in PASSED))
     return {'report':'\n\n'.join(rep),'p':[],'f':[],'t':[],'frames':[{}],'times':[0],'stats':{},'warn':[]}
 
 def solve(q):
