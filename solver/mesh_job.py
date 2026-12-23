@@ -779,21 +779,157 @@ def fluid_mesh(X,tris,tags,h):
     gmsh.option.setNumber('Mesh.MeshSizeMax',h); gmsh.option.setNumber('Mesh.MshFileVersion',2.2)
     gmsh.model.mesh.generate(3); gmsh.write('p.msh'); gmsh.finalize()
 
-def flow_solve(q,X,tris,tags,areas):
+def fast_newton(text):
+    # slow flow only: start Newton early and take full steps (same tolerance, far fewer iterations)
+    a='Nonlinear System Newton After Iterations = 5\n Nonlinear System Relaxation Factor = 0.7'
+    return text.replace(a,'Nonlinear System Newton After Iterations = 2\n Nonlinear System Relaxation Factor = 1.0')
+
+def flow_change(out):
+    # (number of nonlinear iterations, last relative change) of the flow solver
+    r=re.findall(r'ComputeChange: NS \(ITER=\d+\) \(NRM,RELC\): \(\s*\S+\s+(\S+)\s*\) :: navier-stokes',out,re.I)
+    return len(r),(float(r[-1]) if r else None)
+
+def flow_solve(q,X,tris,tags,areas,seal=None):
     # steady laminar flow on a fresh mesh; X in mm
-    fluid_mesh(X,tris,tags,float(q['h']))
+    t0=time.time(); fluid_mesh(X,tris,tags,float(q['h'])); t1=time.time()
     run(['ElmerGrid','14','2','p.msh','-out','p','-scale','0.001','0.001','0.001'])
     B=q['bcs']; st={}
     keys=[(n,) for n in range(len(B))]+[(len(B),)]
     nn=int(open('p/mesh.header').readline().split()[0])   # size of the fluid mesh only: direct solver while it is small
-    open('case.sif','w').write(sif(q,nn,keys,areas,st))
+    text=sif(q,nn,keys,areas,st); fast=st.get('re',1e9)<500
+    st['sealed']=0
+    if seal:
+        pts_,walls_xyz,gmin=seal
+        st['sealed']=block_gap(pts_,walls_xyz,gmin,float(q['h']))
+        if st['sealed']:
+            m=q['mats'][0]; mu=float(m.get('mu',0.001)); drag=200*mu/(gmin*1e-3)**2
+            text+=(f"\nBody 2\n Target Bodies(1) = 2\n Equation = 1\n Material = 2\nEnd\nMaterial 2\n Density = {m['rho']}\n Viscosity = {mu}\n"
+                   f" Porous Media = Logical True\n Porous Resistivity = Real {drag:.6g}\nEnd\n")
+    open('case.sif','w').write(fast_newton(text) if fast else text)
     import glob
     for fn in glob.glob('**/case*.vtu',recursive=True): os.remove(fn)
-    log_=run(['ElmerSolver','case.sif'])
+    r=subprocess.run(['ElmerSolver','case.sif'],capture_output=True,text=True); out=r.stdout+r.stderr
+    its,change=flow_change(out)
+    if fast and (r.returncode or (change is not None and change>1e-4)):   # full steps failed: damped settings
+        open('case.sif','w').write(text)
+        for fn in glob.glob('**/case*.vtu',recursive=True): os.remove(fn)
+        out=run(['ElmerSolver','case.sif']); its+=flow_change(out)[0]
+    else:
+        log.append(out[-3000:]); assert r.returncode==0,'ElmerSolver failed'
+    st.update(nodes=nn,its=its,t_mesh=t1-t0,t_flow=time.time()-t1)
     fn=sorted(glob.glob('**/case*.vtu',recursive=True))[-1]
     P,T,f=read_vtu(fn)
     assert 'velocity' in f and 'pressure' in f,'the flow result has no velocity/pressure'
     return P,T,f,st
+
+# ---- contact: solid against walls (also sharp edges / small obstacles) and solid against solid ----
+def closest_points(x,A,B,C):
+    # closest point of every triangle (A,B,C) to point x, with its barycentric weights
+    ab=B-A; ac=C-A; ap=x-A; bp=x-B; cp=x-C; dot=lambda u,v:(u*v).sum(1)
+    d1,d2,d3,d4,d5,d6=dot(ab,ap),dot(ac,ap),dot(ab,bp),dot(ac,bp),dot(ab,cp),dot(ac,cp)
+    va=d3*d6-d5*d4; vb=d5*d2-d1*d6; vc=d1*d4-d3*d2
+    div=lambda n,d:n/np.where(np.abs(d)<1e-30,1e-30,d)
+    den=va+vb+vc; v=div(vb,den); w=div(vc,den)
+    W=np.stack([1-v-w,v,w],1); done=np.zeros(len(A),bool)
+    def region(mask,w0,w1,w2):
+        m=mask&~done
+        W[m]=np.stack([w0,w1,w2],1)[m]; done[m]=True
+    z=np.zeros(len(A)); o=z+1
+    region((d1<=0)&(d2<=0),o,z,z); region((d3>=0)&(d4<=d3),z,o,z); region((d6>=0)&(d5<=d6),z,z,o)
+    t=div(d1,d1-d3); region((vc<=0)&(d1>=0)&(d3<=0),1-t,t,z)
+    t=div(d2,d2-d6); region((vb<=0)&(d2>=0)&(d6<=0),1-t,z,t)
+    t=div(d4-d3,(d4-d3)+(d5-d6)); region((va<=0)&(d4>=d3)&(d5>=d6),z,1-t,t)
+    return W[:,:1]*A+W[:,1:2]*B+W[:,2:]*C, W
+
+def inward(X,faces):
+    # faces: (corner ids, node on the inner side) -> corner ids and normals pointing to that side
+    T=np.array([list(t) for t,_ in faces]); O=np.array([o for _,o in faces])
+    m=np.cross(X[T[:,1]]-X[T[:,0]],X[T[:,2]]-X[T[:,0]]); m/=np.maximum(np.linalg.norm(m,axis=1),1e-30)[:,None]
+    return T,np.where((((X[O]-X[T[:,0]])*m).sum(1)<0)[:,None],-m,m)
+
+def allowed(g,gmin): return g-gmin if g>gmin else 0.5*max(g,0.0)
+
+def wall_pairs(X0,Xc,walls,faces_s,nodes,gmin,reach):
+    # walls: fluid-side oriented wall triangles; faces_s: solid surface triangles (for wall edges).
+    # pair = (node, unit normal wall->node, travel allowed towards the wall)
+    T,m=inward(X0,walls); A,B,C=X0[T[:,0]],X0[T[:,1]],X0[T[:,2]]
+    out=[]
+    for v in nodes:
+        q,_=closest_points(Xc[v],A,B,C); r=Xc[v]-q; dist=np.linalg.norm(r,axis=1)
+        touch=[m[i] for i in np.flatnonzero(dist<0.02*gmin)]
+        front=(r*m).sum(1)>0
+        seen=[]
+        for i in np.flatnonzero((dist>=0.02*gmin)&(dist<reach)&front)[np.argsort(dist[(dist>=0.02*gmin)&(dist<reach)&front])]:
+            n=r[i]/dist[i]
+            if any(abs(m[i]@t)>0.82 for t in touch) or any(n@k>0.82 for k in seen): continue
+            seen.append(n); out.append((int(v),n,allowed(float((X0[v]-q[i])@n),gmin)))
+            if len(seen)==6: break
+    # sharp wall edges and small obstacles can poke between solid nodes: test them against the solid faces
+    sharp=[v for v,(Bs,_) in wall_space(X0,[t for t,_ in walls]).items() if Bs.shape[1]<2]
+    if sharp and len(faces_s):
+        F=np.array([list(t) for t in faces_s]); FA,FB,FC=Xc[F[:,0]],Xc[F[:,1]],Xc[F[:,2]]
+        onset=set(int(k) for k in nodes); done=set()
+        for w in sharp:
+            q,W=closest_points(X0[w],FA,FB,FC); r=q-X0[w]; dist=np.linalg.norm(r,axis=1); i=int(np.argmin(dist))
+            if not 0.02*gmin<dist[i]<reach: continue
+            n=r[i]/dist[i]
+            for j,v in enumerate(F[i]):
+                v=int(v)
+                if W[i,j]>0.1 and v in onset and (v,w) not in done:
+                    done.add((v,w)); out.append((v,n,allowed(float((X0[v]-X0[w])@n),gmin)))
+    return out
+
+def body_pairs(X0,Xc,bodies,gmin,reach):
+    # solid-solid: bodies = list of surface faces (corner ids, inner node) of each solid part
+    # pair = (node, corner ids of the other face, weights, reference gap)
+    out=[]; nd=[{int(v) for t,_ in F for v in t} for F in bodies]
+    for i in range(len(bodies)):
+        for j in range(len(bodies)):
+            if i==j: continue
+            T,m=inward(X0,bodies[j]); A,B,C=Xc[T[:,0]],Xc[T[:,1]],Xc[T[:,2]]
+            ref=np.cross(X0[T[:,1]]-X0[T[:,0]],X0[T[:,2]]-X0[T[:,0]])
+            mc=-np.sign((ref*m).sum(1))[:,None]*np.cross(B-A,C-A)      # deformed outward normals of body j
+            for v in sorted(nd[i]-nd[j]):
+                q,W=closest_points(Xc[v],A,B,C); r=Xc[v]-q; dist=np.linalg.norm(r,axis=1); k=int(np.argmin(dist))
+                if not dist[k]<reach or r[k]@mc[k]<0: continue    # far, or on the inner side
+                g0=float(np.linalg.norm(X0[v]-W[k]@X0[T[k]]))
+                if g0>0.05*gmin: out.append((v,T[k].copy(),W[k].copy(),g0))
+    return out
+
+def add_contact(inp,pairs,bpairs,X,first_node,first_elem,k):
+    # one-sided stiff springs: to a far fixed anchor (walls) or to a tied point on the other solid
+    L=1000.0; nodes=[]; elems=[]; fix=[]; eqs=[]; a=first_node; e=first_elem
+    def spring(n1,n2,c):
+        nonlocal e
+        elems.extend([f'*ELEMENT, TYPE=SPRINGA, ELSET=CS{e}',f'{e},{n1},{n2}',f'*SPRING, ELSET=CS{e}, NONLINEAR',
+                      f'{-k*100:.9g},{-c-100:.9g}',f'0.,{-c:.9g}','0.,1000.'])
+        e+=1
+    for v,n,c in pairs:
+        x=X[v]-n*L; nodes.append(f'{a},{x[0]:.12g},{x[1]:.12g},{x[2]:.12g}'); fix.append(f'{a},1,3'); spring(a,v,c); a+=1
+    for v,t,w,c in bpairs:
+        x=w@X[t]; nodes.append(f'{a},{x[0]:.12g},{x[1]:.12g},{x[2]:.12g}')
+        use=[(int(n),float(c)) for n,c in zip(t,w) if c>1e-6]
+        for dof in (1,2,3):
+            terms=[f'{a},{dof},1.']+[f'{n},{dof},{-c:.9g}' for n,c in use]
+            eqs+=['*EQUATION',str(len(terms)),','.join(terms)]
+        spring(a,v,c); a+=1
+    inp=inp.replace('*MATERIAL','\n'.join(['*NODE']+nodes+elems+eqs)+'\n*MATERIAL',1)
+    return inp.replace('*NODE FILE','\n'.join(['*BOUNDARY']+fix)+'\n*NODE FILE',1) if fix else inp
+
+def block_gap(points,walls_xyz,gmin,h):
+    # make the fluid tets of a contact gap porous (Darcy drag), so that the gap is (nearly) sealed
+    nodes={}
+    for ln in open('p/mesh.nodes'):
+        w=ln.split(); nodes[w[0]]=(float(w[2])*1000,float(w[3])*1000,float(w[4])*1000)
+    rows=[ln.split() for ln in open('p/mesh.elements')]
+    cen=np.array([np.mean([nodes[n] for n in r[3:7]],axis=0) for r in rows])
+    near=cKDTree(points).query(cen)[0]<h
+    hit=0; A,B,C=walls_xyz
+    for i in np.flatnonzero(near):
+        q,_=closest_points(cen[i],A,B,C)
+        if np.linalg.norm(cen[i]-q,axis=1).min()<1.2*gmin: rows[i][1]='2'; hit+=1
+    if hit: open('p/mesh.elements','w').write(''.join(' '.join(r)+'\n' for r in rows))
+    return hit
 
 def solve_fsi_remesh(q,M):
     mats=q['mats']; B=q['bcs']
@@ -823,12 +959,25 @@ def solve_fsi_remesh(q,M):
     Ms={'pos':M['pos'],'tets':[M['tets'][i] for i in so],'faces':[M['faces'][n] for n in sb]}
     mu=float(mats[fl[0]].get('mu',0.001))
     d=np.zeros_like(X0); om=0.5; prev=None; conv=False; res=0
-    good=d; cuts=0; it=0
+    hf=float(q['h']); gmin=float(q.get('gap') or 0.3*hf)
+    fwalls=[]
+    for k,(_,opp) in bfaces(TFl).items():
+        fwalls+=[(t[:3],opp) for t in fs[k] if k not in ss]
+    bodies=[]; Fs={i:bfaces(M['tets'][i]) for i in so}
+    for i in so:      # outer faces of every solid; faces bonded to another solid are left out
+        S=split4(M['tets'][i])
+        bodies.append([(t[:3],Fs[i][k][1]) for k in Fs[i] if not any(k in Fs[j] for j in so if j!=i) for t in S[k]])
+    faces_s=[t[:3] for t in inter]
+    kc=10*max(float(mats[i]['E']) for i in so)*hf
+    nel=sum(len(M['tets'][i]) for i in so); touching=0; cpts=[]
+    Tw,_=inward(X0,fwalls); walls_xyz=(X0[Tw[:,0]],X0[Tw[:,1]],X0[Tw[:,2]])
+    reach=float(np.linalg.norm(np.ptp(X0[inodes],axis=0)))+4*hf
+    good=d; cuts=0; it=0; tm={'walls':0,'mesh':0,'flow':0,'solid':0}; its=0
     while it<40:
-        X=morph_walls(X0,tris,inter,d)
+        t0=time.time(); X=morph_walls(X0,tris,inter,d); tm['walls']+=time.time()-t0
         try:
             assert not folded(X0,X,tris),'the wall mesh folds over'
-            P,T,f,st=flow_solve(qf,X,tris,tags,areas)
+            P,T,f,st=flow_solve(qf,X,tris,tags,areas,(cpts,walls_xyz,gmin) if cpts else None)
         except Exception as e:
             # the step was too large for the mesh: go half way back to the last shape that worked
             try: gmsh.finalize()
@@ -836,6 +985,7 @@ def solve_fsi_remesh(q,M):
             assert it and cuts<6,f'the fluid mesh cannot follow the deformation (the solid probably touches a wall or closes the passage): {e}'
             cuts+=1; d=good+0.5*(d-good); om*=0.5; log.append(f'FSI step cut {cuts}: {e}'); continue
         good=d; cuts=0; it+=1
+        tm['mesh']+=st.pop('t_mesh'); tm['flow']+=st.pop('t_flow'); its+=st.pop('its'); t0=time.time()
         tree=cKDTree(P); wid=tree.query(X[np.array(inter)]*0.001)[1]
         F=traction(P,T,f['velocity'],f['pressure'],mu,[tuple(int(v) for v in r) for r in wid])
         load={}
@@ -846,7 +996,32 @@ def solve_fsi_remesh(q,M):
         log_=run(['ccx','-i','solid']); assert '*ERROR' not in log_,'CalculiX error: '+log_[log_.index('*ERROR'):][:600]
         frd=read_frd(open('solid.frd').read()); U=frd['DISP'][-1]
         new=np.zeros_like(X0)
-        for n,v in U.items(): new[n]=v[:3]
+        for n,v in U.items():
+            if n<len(X0): new[n]=v[:3]
+        # contact pairs are re-linearised about the current accepted shape (handles sliding and moving partners)
+        Xc=X0+d
+        pairs=wall_pairs(X0,Xc,fwalls,faces_s,inodes,gmin,reach)
+        bp=body_pairs(X0,Xc,bodies,gmin,reach) if len(bodies)>1 else []
+        unit=lambda x:x/max(np.linalg.norm(x),1e-30)
+        def sep(u,v,t,w):   # gap along the direction of the current accepted shape (negative = crossed)
+            return float((X0[v]+u[v]-w@(X0[t]+u[t]))@unit(Xc[v]-w@Xc[t]))
+        violated=any(-(new[v]@n)>c for v,n,c in pairs) or any(sep(new,v,t,w)<min(gmin,g0) for v,t,w,g0 in bp)
+        touching=0; cpts=[]
+        if violated:
+            mv=np.linalg.norm(new,axis=1)
+            use=[(v,n,c) for v,n,c in pairs if c<1.5*mv[v]+2*gmin]
+            buse=[(v,t,w,allowed(g0,gmin)) for v,t,w,g0 in bp if g0<1.5*(mv[v]+mv[t].max())+2*gmin]
+            open('solid.inp','w').write(add_contact(inp,use,buse,X0,len(X0),nel+1,kc))
+            log_=run(['ccx','-i','solid']); assert '*ERROR' not in log_,'CalculiX contact error: '+log_[log_.index('*ERROR'):][:600]
+            frd=read_frd(open('solid.frd').read()); U=frd['DISP'][-1]
+            for n,v in U.items():
+                if n<len(X0): new[n]=v[:3]
+            hit={v for v,n,c in use if -(new[v]@n)>0.98*c}
+            g0s={(v,tuple(t)):g for v,t,w,g in bp}
+            hit|={v for v,t,w,c in buse if sep(new,v,t,w)<1.02*(g0s[(v,tuple(t))]-c)}
+            touching=len(hit); cpts=[X0[v]+new[v] for v in sorted(hit)]
+            assert all(-(new[v]@n)<c+0.6*gmin for v,n,c in use),'wall contact failed: the solid goes through a wall'
+        tm['solid']+=time.time()-t0
         r=(new-d)[inodes]; res=np.abs(r).max()/max(np.abs(new).max(),1e-3*float(q['h']))
         log.append(f'FSI iteration {it}: residual {res:.2e}'); print(log[-1],time.strftime('%H:%M:%S'),flush=True)
         if res<5e-3: conv=True; break
@@ -864,7 +1039,11 @@ def solve_fsi_remesh(q,M):
     fr={'U':rnd([np.linalg.norm(d[n]) for n in sn]+[0]*nf),'S':rnd([vm(S[n]) for n in sn]+[0]*nf),
         'W':rnd([0]*ns+np.linalg.norm(f['velocity'],axis=1).tolist()),'Pa':rnd([0]*ns+f['pressure'].tolist())}
     st.update(ne=len(tets),nn=len(pts),qmin=M['qmin'],remesh=it)
+    st['timing']=' '.join(f'{k}={v:.0f}s' for k,v in tm.items())+f" | fluid nodes={st.pop('nodes')}, flow iterations={its}"
     warn=[] if conv else [f'FSI coupling not converged after {it} iterations (residual {res:.1e}); refine the mesh or lower the inlet speed']
+    st['contact']=touching
+    st['sealed']=st.get('sealed',0)
+    if touching: warn.append(f'contact at {touching} nodes; a {gmin:.2g} mm gap is kept and sealed with a porous layer ({st["sealed"]} elements)')
     if st.get('re',0)>2300: warn.append(f"Re={st['re']:.3g} is turbulent but this mode is laminar")
     faces=[v for tri,_ in bfaces(tets).values() for v in tri]
     return {'p':pts.round(5).ravel().tolist(),'t':tets.ravel().tolist(),'f':faces,'frames':[fr],'times':[0],'stats':st,'warn':warn}
@@ -919,7 +1098,7 @@ def t_fsi():
          {'type':'fix','v':[],'faces':[pts((50,0,5),(1,0,0),(0,0,3))]}]
     r=solve(tjob([fluid,brep(flap)],[tmat(fl=1,rho=1000),tmat(E=0.5,rho=1100)],bcs,h=2.5,fsi2=True,remesh=True))
     u=max(r['frames'][0]['U'])
-    return 0<u<10 and not any('converged' in w for w in r['warn']), f"Umax={u:.4g} mm, iterations={r['stats']['remesh']}; {r['warn']}"
+    return 0<u<10 and not any('converged' in w for w in r['warn']), f"Umax={u:.4g} mm, iterations={r['stats']['remesh']}; {r['warn']} [{r['stats']['timing']}]"
 
 def t_fsi_large():
     flap=lambda o:o.addBox(48,0,0,4,12,10)
@@ -928,9 +1107,29 @@ def t_fsi_large():
          {'type':'fix','v':[],'faces':[pts((50,0,5),(1,0,0),(0,0,3))]},{'type':'force','v':[0.5,0,0],'faces':[pts((48,6,5),(0,3,0),(0,0,3))]}]
     r=solve(tjob([fluid,brep(flap)],[tmat(fl=1,rho=1000),tmat(E=0.5,rho=1100)],bcs,h=2.5,fsi2=True,remesh=True))
     u=max(r['frames'][0]['U'])
-    return 1.5<u<9 and not any('converged' in w for w in r['warn']), f"Umax={u:.4g} mm (element 2.5 mm), iterations={r['stats']['remesh']}; {r['warn']}"
+    return 1.5<u<9 and not any('converged' in w for w in r['warn']), f"Umax={u:.4g} mm (element 2.5 mm), iterations={r['stats']['remesh']}; {r['warn']} [{r['stats']['timing']}]"
 
-TESTS=(('large deformation FSI',t_fsi_large),('waveguide S-parameters',t_wave),('iron saturation',t_sat),('eddy current + heat',t_eddy),('FSI remeshing',t_fsi))
+def t_fsi_contact():
+    flap=lambda o:o.addBox(48,0,0,4,12,10)
+    def channel(o):
+        a=o.addBox(0,0,0,100,20,10); o.cut([(3,a)],[(3,flap(o)),(3,o.addBox(55,8,0,5,12,10))])
+    bcs=[{'type':'inlet','v':[0.02],'faces':[pts((0,10,5),(0,5,0),(0,0,3))]},{'type':'outlet','v':[0],'faces':[pts((100,10,5),(0,5,0),(0,0,3))]},
+         {'type':'fix','v':[],'faces':[pts((50,0,5),(1,0,0),(0,0,3))]},{'type':'force','v':[0.5,0,0],'faces':[pts((48,6,5),(0,3,0),(0,0,3))]}]
+    r=solve(tjob([brep(channel),brep(flap)],[tmat(fl=1,rho=1000),tmat(E=0.5,rho=1100)],bcs,h=2.5,fsi2=True,remesh=True))
+    u=max(r['frames'][0]['U']); n=r['stats']['contact']
+    return n>0 and r['stats']['sealed']>0 and 1.5<u<3.8 and not any('converged' in w for w in r['warn']), f"Umax={u:.4g} mm (wall at 3 mm), contact nodes={n}, sealed elements={r['stats']['sealed']}, iterations={r['stats']['remesh']}; {r['warn']} [{r['stats']['timing']}]"
+
+def t_fsi_bodies():
+    f1=lambda o:o.addBox(40,0,0,4,12,10); f2=lambda o:o.addBox(47,0,0,4,12,10)
+    fluid=brep(lambda o:o.cut([(3,o.addBox(0,0,0,100,20,10))],[(3,f1(o)),(3,f2(o))]))
+    bcs=[{'type':'inlet','v':[0.02],'faces':[pts((0,10,5),(0,5,0),(0,0,3))]},{'type':'outlet','v':[0],'faces':[pts((100,10,5),(0,5,0),(0,0,3))]},
+         {'type':'fix','v':[],'faces':[pts((42,0,5),(1,0,0),(0,0,3))]},{'type':'fix','v':[],'faces':[pts((49,0,5),(1,0,0),(0,0,3))]},
+         {'type':'force','v':[0.5,0,0],'faces':[pts((40,6,5),(0,3,0),(0,0,3))]}]
+    r=solve(tjob([fluid,brep(f1),brep(f2)],[tmat(fl=1,rho=1000),tmat(E=0.5,rho=1100),tmat(E=0.5,rho=1100)],bcs,h=2.5,fsi2=True,remesh=True))
+    n=r['stats']['contact']
+    return n>0 and not any('converged' in w for w in r['warn']), f"contact nodes={n}, Umax={max(r['frames'][0]['U']):.4g} mm, iterations={r['stats']['remesh']}; {r['warn']} [{r['stats']['timing']}]"
+
+TESTS=(('two solids contact',t_fsi_bodies),('wall contact FSI',t_fsi_contact),('large deformation FSI',t_fsi_large),('waveguide S-parameters',t_wave),('iron saturation',t_sat),('eddy current + heat',t_eddy),('FSI remeshing',t_fsi))
 
 def selftest():
     rep=[]; home=os.getcwd()
