@@ -67,7 +67,7 @@ def mesh(q):
         for s in surf:
             up=[int(v) for v in gmsh.model.getAdjacencies(2,s)[0]]
             if len(up)==2 and sorted(isfl.get(v,False) for v in up)==[False,True]: on[s].add(len(q['bcs'])+1); nif+=1
-        if mag:
+        if mag or is_em(q):
             for _,s in gmsh.model.getBoundary([(3,int(v)) for v in air+[g for t in parts for d,g in t]],combined=True,oriented=False):
                 on[abs(s)].add(len(q['bcs'])+2)
         keys=sorted({tuple(sorted(v)) for v in on.values() if v})
@@ -77,7 +77,7 @@ def mesh(q):
         areas=[sum(occ.getMass(2,s) for s in f)*1e-6 for f in faces]
         h=float(q['h'])
         for k,v in {'Mesh.MeshSizeMax':h,'Mesh.MeshSizeMin':h/20,'Mesh.MeshSizeFromCurvature':20,
-            'Mesh.Algorithm3D':alg,'Mesh.ElementOrder':1 if mag else 2,'Mesh.HighOrderOptimize':2,
+            'Mesh.Algorithm3D':alg,'Mesh.ElementOrder':1 if mag or is_em(q) else 2,'Mesh.HighOrderOptimize':2,
             'Mesh.OptimizeNetgen':1,'Mesh.MshFileVersion':2.2}.items(): gmsh.option.setNumber(k,v)
         if mag:  # fine in the parts, coarse far away
             gmsh.option.setNumber('Mesh.MeshSizeMax',h*8); gmsh.option.setNumber('Mesh.MeshSizeFromCurvature',0)
@@ -93,6 +93,16 @@ def mesh(q):
             fld.setAsBackgroundMesh(th)
         gmsh.model.mesh.generate(3)
         extra={'nif':nif,'faces':[[int(s) for s in f] for f in faces],'vols':[[int(g) for g in gmsh.model.getEntitiesForPhysicalGroup(3,i+1)] for i in range(len(parts))]}
+        if is_em(q):
+            extra['ports']=[]
+            for n,f in enumerate(faces):
+                bx=np.array([gmsh.model.getBoundingBox(2,s) for s in f])
+                up={int(v) for s in f for v in gmsh.model.getAdjacencies(2,s)[0]}
+                own=[i for i,v in enumerate(extra['vols']) if up&set(v)]
+                assert len(own)==1 and all(len(gmsh.model.getAdjacencies(2,s)[0])==1 for s in f),f'condition {n+1}: a wave condition must be on an outer face of one part'
+                ids=np.concatenate([gmsh.model.mesh.getElementsByType(2,s)[1] for s in f])
+                tri=np.array([gmsh.model.mesh.getNode(int(i))[0] for i in ids]).reshape(-1,3,3)
+                extra['ports'].append({'box':bx[:,:3].min(0).tolist()+bx[:,3:].max(0).tolist(),'part':own[0],'tri':tri.tolist()})
         return keys,areas,extra
     for heal,alg in ((False,10),(False,1),(True,1)):
         try: keys,areas,extra=build(heal,alg); break
@@ -103,14 +113,14 @@ def mesh(q):
     gmsh.write('p.msh')
     tags,xyz,_=gmsh.model.mesh.getNodes()
     pos=dict(zip(tags.tolist(),xyz.reshape(-1,3)))
-    order=1 if is_mag(q) else 2
+    order=1 if is_mag(q) or is_em(q) else 2
     tet,trt,nv,nt=(4,2,4,3) if order==1 else (11,9,10,6)
     tri=gmsh.model.mesh.getElementsByType(trt)[1].reshape(-1,nt)[:,:3]
     ids,inv=np.unique(tri,return_inverse=True)
     V=np.array([pos[i] for i in ids.tolist()])
     ne=len(gmsh.model.mesh.getElementsByType(tet)[0])
     q10=gmsh.model.mesh.getElementQualities(gmsh.model.mesh.getElementsByType(tet)[0],'minSICN')
-    M={'pos':pos,'nif':extra['nif']}
+    M={'pos':pos,'nif':extra['nif'],'ports':extra.get('ports')}
     if order==2:
         get=lambda t,tags,n:np.concatenate([gmsh.model.mesh.getElementsByType(t,g)[1] for g in tags] or [[]]).astype(np.int64).reshape(-1,n)
         M['tets']=[get(11,v,10) for v in extra['vols']]; M['faces']=[get(9,f,6) for f in extra['faces']]
@@ -172,35 +182,78 @@ def mag_change(out):
     r=re.findall(r'ComputeChange: NS \(ITER=\d+\) \(NRM,RELC\): \(\s*\S+\s+(\S+)\s*\) :: mgdynamics\s*$',out,re.M|re.I)
     return float(r[-1]) if r else None
 
+def em_freq(q): return float(q.get('emf') or 0)
+
+HARM_FIELDS=tuple((k,n,sc,nc) for k,n,sc,nc in (('Bre','magnetic flux density re',1000,3),('Bim','magnetic flux density im',1000,3),
+    ('Jre','current density re',1e-6,3),('Jim','current density im',1e-6,3),('Q','joule heating',1,1),('T','temperature',1,1)))
+
+def skin_warnings(q):
+    # skin depth of every conducting part; first-order elements need about 2 across it
+    w=2*np.pi*em_freq(q); h=float(q['h']); out=[]
+    for i,m in enumerate(q['mats']):
+        sig=float(m.get('sig',0) or 0)
+        if sig<=0 or float(m.get('NI',0) or 0): continue
+        P=m.get('bh'); mur=P[1][1]/P[1][0]/MU0 if P else float(m.get('mur',1) or 1)
+        d=(2/(w*MU0*mur*sig))**0.5*1000
+        if h>d/2*1.01: out.append(f'part {i+1}: skin depth {d:.3g} mm, element size should be at most {d/2:.3g} mm')
+    return out
+
 def sif_mag(q,keys,relax=1.0):
-    assert not q['bcs'],'magnetics takes no face conditions; remove them (coil and magnet are set in the part material)'
+    heat=bool(q['bcs'])   # eddy-current losses -> temperature
+    assert not heat or em_freq(q)>0,'thermal conditions with magnetics need an eddy-current analysis (electromagnetic frequency > 0)'
+    if heat:
+        types={b['type'] for b in q['bcs']}
+        assert types<={'temp','conv','flux'},'with eddy currents only temperature, convection and heat flux conditions are supported'
+        assert types&{'temp','conv'},'heat needs a temperature or convection face'
+        assert int(q.get('steps',1))==1,'eddy-current heating is steady: set time steps to 1'
     mats=q['mats']; n=len(mats); coils=[i for i,m in enumerate(mats) if float(m.get('NI',0) or 0)]
+    f=em_freq(q); assert f>=0,'electromagnetic frequency must not be negative'
+    assert not f or coils,'a harmonic (eddy current) analysis needs a coil (ampere-turns)'
+    assert not f or not any(float(m.get('Br',0) or 0) for m in mats),'a permanent magnet is a static source; set the electromagnetic frequency to 0'
+    wl=f'\n Angular Frequency = {2*np.pi*f:.12g}' if f else ''
     o=['Header\n Mesh DB "." "p"\nEnd',
-       'Simulation\n Coordinate System = Cartesian 3D\n Simulation Type = Steady\n Steady State Max Iterations = 1\n Post File = "case.vtu"\n Ascii Output = True\nEnd']
+       'Simulation\n Coordinate System = Cartesian 3D\n Simulation Type = Steady\n Steady State Max Iterations = 1'+wl+'\n Post File = "case.vtu"\n Ascii Output = True\nEnd']
     S=[]
     if coils: S.append('Equation = CoilSolver\n Procedure = "CoilSolver" "CoilSolver"\n Linear System Solver = Iterative\n Linear System Iterative Method = BiCGStab\n Linear System Preconditioning = ILU2\n Linear System Max Iterations = 1000\n Linear System Convergence Tolerance = 1e-8\n Coil Closed = Logical True\n Narrow Interface = Logical True\n Calculate Elemental Fields = Logical True\n Fix Input Current Density = True')
     S.append('Equation = MGDynamics\n Procedure = "MagnetoDynamics" "WhitneyAVSolver"\n'+(' Fix Input Current Density = True\n jfix: Linear System Iterative Method = idrs\n jfix: Linear System Preconditioning = ILU1\n Use Elemental CoilCurrent = True\n' if coils else '')
         +' Linear System Solver = Iterative\n Linear System Iterative Method = BiCGStabl\n BiCGStabl Polynomial Degree = 6\n Linear System Preconditioning = none\n Linear System Max Iterations = 3000\n Linear System Convergence Tolerance = 1e-8\n Linear System Abort Not Converged = False')
     S.append('Equation = MGDynamicsCalc\n Procedure = "MagnetoDynamics" "MagnetoDynamicsCalcFields"\n Calculate Nodal Fields = True\n Calculate Elemental Fields = False\n Calculate Magnetic Flux Density = True\n Linear System Solver = Iterative\n Linear System Symmetric = True\n Linear System Iterative Method = CG\n Linear System Preconditioning = ILU0\n Linear System Max Iterations = 5000\n Linear System Convergence Tolerance = 1e-8')
+    if f:
+        i=next(i for i,x in enumerate(S) if 'WhitneyAVSolver' in x)
+        S[i]=('Equation = MGDynamics\n Procedure = "MagnetoDynamics" "WhitneyAVHarmonicSolver"\n Variable = "AV[AV re:1 AV im:1]"'+wl
+            +'\n Use Elemental CoilCurrent = Logical True\n Fix Input Current Density = False\n Linear System Symmetric = True\n Linear System Solver = Iterative\n Linear System Iterative Method = BiCGStabl\n BiCGStabl Polynomial Degree = 6\n Linear System Preconditioning = none\n Linear System Max Iterations = 8000\n Linear System Convergence Tolerance = 1e-7\n Linear System Abort Not Converged = True')
+        i=next(i for i,x in enumerate(S) if 'MagnetoDynamicsCalcFields' in x)
+        S[i]+=wl+'\n Calculate Current Density = True\n Calculate Joule Heating = True'
     bh=[bh_table(m) for m in mats]
     if any(bh):
         # saturation: Newton iterations on the AV solver (damped Picard on the retry)
         i=next(i for i,x in enumerate(S) if 'WhitneyAVSolver' in x)
         S[i]+=(f'\n Nonlinear System Max Iterations = {40 if relax==1 else 150}\n Nonlinear System Convergence Tolerance = 1e-5\n Nonlinear System Relaxation Factor = {relax}'
             +('\n Newton-Raphson Iteration = Logical True' if relax==1 else ''))
-    ids=list(range(1,len(S)+1))
+    nem=len(S)
+    if heat:
+        i=next(i for i,x in enumerate(S) if 'MagnetoDynamicsCalcFields' in x)
+        S[i]=S[i].replace('Calculate Elemental Fields = False','Calculate Elemental Fields = True')
+        S.append('Equation = Heat Equation\n Procedure = "HeatSolve" "HeatSolver"\n Variable = Temperature\n Linear System Solver = Iterative\n Linear System Iterative Method = BiCGStab\n Linear System Preconditioning = ILU1\n Linear System Max Iterations = 5000\n Linear System Convergence Tolerance = 1e-9\n Linear System Abort Not Converged = True')
+    ids=list(range(1,nem+1))
     o+= [f'Solver {i+1}\n {s}\nEnd' for i,s in enumerate(S)]
     o.append(f'Equation 1\n Active Solvers({len(ids)-(1 if coils else 0)}) = {" ".join(map(str,ids[1 if coils else 0:]))}\nEnd')
     if coils: o.append(f'Equation 2\n Active Solvers({len(ids)}) = {" ".join(map(str,ids))}\nEnd')
+    if heat:
+        for e,a in ((3,ids[1 if coils else 0:]),(4,ids)):
+            o.append(f'Equation {e}\n Active Solvers({len(a)+1}) = {" ".join(map(str,a+[nem+1]))}\nEnd')
+        o.append('Body Force 1\n Joule Heat = Logical True\nEnd')
     AX=((1,0,0),(0,1,0),(0,0,1))
     for i in range(n+1):
         coil=i in coils
-        o.append(f'Body {i+1}\n Target Bodies(1) = {i+1}\n Equation = {2 if coil else 1}\n Material = {i+1}\nEnd')
+        o.append(f'Body {i+1}\n Target Bodies(1) = {i+1}\n Equation = {(2 if coil else 1)+(2 if heat and i<n else 0)}\n Material = {i+1}\n'+(' Body Force = 1\n' if heat and i<n and not coil else '')+'End')
         m=mats[i] if i<n else {}
         M=f"Material {i+1}\n Relative Permeability = {float(m.get('mur',1) or 1)}\n Relative Permittivity = 1\n"
         if coil: M+=' Electric Conductivity = 1\n'
+        elif f and i<n and float(m.get('sig',0) or 0)>0: M+=f" Electric Conductivity = {float(m['sig'])}\n"
         if i<n and bh[i]:
             M+=' H-B Curve = Variable "dummy"\n  Real Cubic Monotone\n'+''.join(f'   {b:.9g} {h:.9g}\n' for b,h in bh[i])+'  End\n'
+        if heat and i<n: M+=f" Density = {m['rho']}\n Heat Conductivity = {m['k']}\n Heat Capacity = {m.get('cp',460)}\n"
         br=float(m.get('Br',0) or 0)
         if br:
             d=int(m.get('mdir',4)); mag=br/(4e-7*np.pi)/float(m.get('mur',1) or 1)*(-1 if d%2 else 1)
@@ -211,11 +264,106 @@ def sif_mag(q,keys,relax=1.0):
         o.append(f'Component {k+1}\n Name = String "Coil{k+1}"\n Coil Type = String "test"\n Master Bodies(1) = Integer {i+1}\n Desired Coil Current = Real {float(mats[i]["NI"])}\n Coil Normal(3) = {a[0]} {a[1]} {a[2]}\nEnd')
     for k,key in enumerate(keys):
         far=len(q['bcs'])+2 in key
-        o.append(f'Boundary Condition {k+1}\n Target Boundaries(1) = {k+1}\n'+(' AV {e} = 0\n AV = 0\n jfix = Real 0\n' if far else '')+'End')
+        th=''
+        for j in key:
+            if j>=len(q['bcs']): continue
+            t,v=q['bcs'][j]['type'],q['bcs'][j]['v']
+            if t=='temp': th+=f' Temperature = {v[0]}\n'
+            elif t=='flux': th+=f' Heat Flux = {v[0]}\n'
+            else: th+=f' Heat Transfer Coefficient = {v[0]}\n External Temperature = {v[1]}\n'
+        o.append(f'Boundary Condition {k+1}\n Target Boundaries(1) = {k+1}\n'+th+((' AV re {e} = 0\n AV re = 0\n AV im {e} = 0\n AV im = 0\n' if f else ' AV {e} = 0\n AV = 0\n jfix = Real 0\n') if far else '')+'End')
     return '\n'.join(o)+'\n'
 
-def sif(q,nn,keys,areas,st_out=None,nif=0):
+EM_TYPES=('eport','eplane','eabs')
+def is_em(q): return any(b['type'] in EM_TYPES for b in q['bcs'])
+EM_FIELDS=(('Ere','electric field re',1,3),('Eim','electric field im',1,3))
+
+def em_need_h(q):
+    # 12 first-order elements per wavelength, in mm
+    f=em_freq(q); assert f>0,'electromagnetic waves need a positive electromagnetic frequency'
+    n=max((float(m.get('epsr',1) or 1)*float(m.get('mur',1) or 1))**0.5 for m in q['mats'])
+    return 299792458.0/(f*n)*1000/12
+
+def te10(box,n):
+    # axis-aligned rectangular port: a = long side (sine profile), E along the short side
+    d=[box[i+3]-box[i] for i in range(3)]; z=min(range(3),key=lambda i:d[i])
+    u=[i for i in range(3) if i!=z]; a=max(u,key=lambda i:d[i]); b=next(i for i in u if i!=a)
+    assert d[z]<=1e-3*d[b]+1e-4,f'condition {n+1}: a TE10 port must be a flat rectangle normal to X, Y or Z'
+    return a,b,box[a]/1000,d[a]/1000
+
+def sif_em(q,nn,keys,ports):
+    B=q['bcs']; mats=q['mats']; f=em_freq(q); em_need_h(q); w=2*np.pi*f; k0=w/299792458.0
+    assert {b['type'] for b in B}<=set(EM_TYPES),'wave analysis takes only the three wave conditions'
+    assert {'eport','eplane'}&{b['type'] for b in B},'wave analysis needs a source face'
+    for i,m in enumerate(mats):
+        assert not m.get('NI') and not m.get('Br'),'remove coils and magnets from a wave analysis'
+        assert float(m.get('sig',0) or 0)<1e4,f'part {i+1} is a metal: set its conductivity to 0 if it is a dielectric; for a metal object cut it out of the field region (faces without a condition are metal walls)'
+    o=['Header\n Mesh DB "." "p"\nEnd',
+       f'Simulation\n Coordinate System = Cartesian 3D\n Simulation Type = Steady\n Steady State Max Iterations = 1\n Angular Frequency = {w:.12g}\n Post File = "case.vtu"\n Ascii Output = True\nEnd',
+       'Equation 1\n Active Solvers(2) = 1 2\nEnd']
+    for i,m in enumerate(mats):
+        er=float(m.get('epsr',1) or 1); td=float(m.get('tand',0) or 0)
+        o.append(f'Body {i+1}\n Target Bodies(1) = {i+1}\n Equation = 1\n Material = {i+1}\nEnd')
+        o.append(f"Material {i+1}\n Relative Permittivity = {er}\n Relative Permittivity im = {er*td}\n Relative Reluctivity = {1/float(m.get('mur',1) or 1)}\n Electric Conductivity = {float(m.get('sig',0) or 0)}\nEnd")
+    lin=('Linear System Solver = Direct\n Linear System Direct Method = Umfpack' if nn<60000 else
+        'Linear System Solver = Iterative\n Linear System Iterative Method = BiCGStabl\n BiCGStabl polynomial degree = 4\n Linear System Preconditioning = ILU1\n Linear System Max Iterations = 8000\n Linear System Convergence Tolerance = 1e-7\n Linear System Abort Not Converged = True')
+    o.append(f'Solver 1\n Equation = VectorHelmholtz\n Procedure = "VectorHelmholtz" "VectorHelmholtzSolver"\n Variable = "E[E re:1 E im:1]"\n Angular Frequency = {w:.12g}\n '+lin+'\nEnd')
+    o.append(f'Solver 2\n Equation = WaveFields\n Procedure = "VectorHelmholtz" "VectorHelmholtzCalcFields"\n Field Variable = String "E"\n Angular Frequency = {w:.12g}\n Calculate Electric Field = True\n Calculate Nodal Fields = True\n Calculate Elemental Fields = False\n Linear System Solver = Iterative\n Linear System Iterative Method = CG\n Linear System Preconditioning = ILU0\n Linear System Max Iterations = 5000\n Linear System Convergence Tolerance = 1e-8\nEnd')
+    for k,key in enumerate(keys):
+        own=[n for n in key if n<len(B)]; assert len(own)<2,'two wave conditions share a face'
+        s=''
+        if own:
+            n=own[0]; t,v=B[n]['type'],B[n]['v']; P=ports[n]; m=mats[P['part']]
+            kk=k0*(float(m.get('epsr',1) or 1)*float(m.get('mur',1) or 1))**0.5
+            mode=t=='eport' or (t=='eabs' and int(v[0])==1)
+            if mode:
+                a,b,a0,la=te10(P['box'],n); kc=np.pi/la
+                assert kk>kc,f'condition {n+1}: below the TE10 cut-off; use a frequency above {f*kc/kk/1e9:.4g} GHz'
+                beta=(kk**2-kc**2)**0.5
+            else: beta=kk
+            s=f' Electric Robin Coefficient im = Real {beta:.12g}\n'
+            if t=='eport': s+=f' Magnetic Boundary Load {b+1} = Variable "Coordinate {a+1}"\n  Real MATC "{-2*beta*v[0]:.12g}*sin({kc:.12g}*(tx-({a0:.12g})))"\n'
+            if t=='eplane':
+                for c in range(3): s+=f' Magnetic Boundary Load {c+1} = Real {-2*beta*v[c]:.12g}\n'
+        elif len(B)+2 in key: s=' E re {e} = 0\n E im {e} = 0\n'
+        o.append(f'Boundary Condition {k+1}\n Target Boundaries(1) = {k+1}\n'+s+'End')
+    return '\n'.join(o)+'\n'
+
+def sparams(q,ports,P,E):
+    # P: result nodes (mm), E: complex nodal field. Port 1 = source face, ports 2.. = absorbing faces in list order
+    B=q['bcs']; src=[n for n,b in enumerate(B) if b['type'] in ('eport','eplane')]
+    if len(src)!=1: return None,None
+    k0=2*np.pi*em_freq(q)/299792458.0; tree=cKDTree(P); s=src[0]
+    def project(n):
+        t,v=B[n]['type'],B[n]['v']; Pt=ports[n]; m=q['mats'][Pt['part']]
+        mur=float(m.get('mur',1) or 1); kk=k0*(float(m.get('epsr',1) or 1)*mur)**0.5
+        tri=np.array(Pt['tri'],float); Ev=E[tree.query(tri)[1]]
+        L=np.array([[.5,.5,0],[0,.5,.5],[.5,0,.5]])
+        X=np.einsum('qc,ncd->nqd',L,tri); F=np.einsum('qc,ncd->nqd',L,Ev)
+        A=np.linalg.norm(np.cross(tri[:,1]-tri[:,0],tri[:,2]-tri[:,0]),axis=1)/2
+        W=np.repeat(A[:,None]/3,3,axis=1)
+        if t=='eport' or (t=='eabs' and int(v[0])==1):
+            a,b,a0,la=te10(Pt['box'],n); beta=(kk**2-(np.pi/la)**2)**0.5
+            phi=np.einsum('qc,nc->nq',L,np.sin(np.pi*(tri[...,a]/1000-a0)/la)); comp=F[...,b]   # same interpolation as E
+        else:
+            e=np.array(B[s]['v'],float) if B[s]['type']=='eplane' else np.eye(3)[te10(ports[s]['box'],s)[1]]
+            beta=kk; phi=np.ones(X.shape[:2]); comp=F@(e/np.linalg.norm(e))
+        amp=(W*phi*comp).sum()/(W*phi**2).sum()
+        return amp,beta/mur*(W*phi**2).sum()   # second value: power per |amp|^2
+    a1,p1=project(s); E0=float(np.linalg.norm(B[s]['v']))
+    assert E0>0,'the source amplitude is zero'
+    # Elmer's load enters the port condition without i, so the incident wave is +-i*E0; a passive port picks the sign
+    inc=1j*E0 if (a1/1j).real>=0 else -1j*E0
+    S=[a1/inc-1]
+    for n,b in enumerate(B):
+        if b['type']=='eabs': a,p=project(n); S.append(a/inc*(p/p1)**0.5)
+    db=lambda x:20*np.log10(max(abs(x),1e-6))
+    text=' · '.join(f'S{i+1}1 = {abs(x):.3f} ({db(x):.1f} dB, {np.degrees(np.angle(x)):.0f}°)' for i,x in enumerate(S))
+    return text,float(sum(abs(x)**2 for x in S))
+
+def sif(q,nn,keys,areas,st_out=None,nif=0,ports=None):
     st_out={} if st_out is None else st_out
+    if is_em(q): return sif_em(q,nn,keys,ports)
     if is_mag(q): return sif_mag(q,keys)
     if is_ac(q): return sif_ac(q,nn,keys)
     B=q['bcs']; types={b['type'] for b in B}; fl=[bool(m.get('fl')) for m in q['mats']]
@@ -311,7 +459,7 @@ def sif(q,nn,keys,areas,st_out=None,nif=0):
 
 FIELDS=(('B','magnetic flux density',1000,3),('Ar','acoustic re',1,1),('Ai','acoustic im',1,1),('K','kinetic energy',1,1),('T','temperature',1,1),('P','potential',1,1),('U','displacement',1000,3),('S','vonmises',1e-6,1),('W','velocity',1,3),('Pa','pressure',1,1))
 
-def read_vtu(fn):
+def read_vtu(fn,fields=FIELDS):
     # Elmer VTU, ascii or appended raw binary (its default for "Post File").
     # Only the fields we use are read, each checked against the node count:
     # an unused array of the wrong length (Elmer wrote stress_xz with 3x values) must not fail the job.
@@ -341,7 +489,7 @@ def read_vtu(fn):
     start=np.concatenate(([0],off[:-1]))[np.isin(typ,(10,24))]; assert len(start),f'{fn}: no tetrahedra'
     f={}; bad=[]; found={}
     for a in pc.findall('PointData/DataArray'): found.setdefault((a.get('Name') or '').lower(),a)
-    for key,name,_,nc in FIELDS:
+    for key,name,_,nc in fields:
         k=name if name in found else next((k for k in found if name in k and not k.startswith(('mesh ','coil '))),None)
         if k is None: continue
         x=arr(found[k]); c=int(found[k].get('NumberOfComponents',1))
@@ -377,10 +525,10 @@ def tri6(X):
 C3D10=[0,1,2,3,4,5,6,7,9,8]   # gmsh 10-node tet -> CalculiX order
 CFACES=((0,1,2),(0,3,1),(1,3,2),(2,3,0))
 
-def ccx_inp(q,M):
+def ccx_inp(q,M,loads=None):
     B=q['bcs']; types={b['type'] for b in B}; mats=q['mats']
     assert not any(m.get('fl') for m in mats) and not types&{'inlet','outlet'},'CalculiX does not solve fluid flow; use the multiphysics (Elmer) button'
-    assert not types&{'volt','amp','psrc','imped'} and not is_mag(q),'electric, acoustic and magnetic problems run with the multiphysics (Elmer) button'
+    assert not types&{'volt','amp','psrc','imped'} and not is_mag(q) and not is_em(q),'electric, acoustic and magnetic problems run with the multiphysics (Elmer) button'
     heat=bool(types&{'temp','flux','conv'}); st=bool(types&{'fix','force','press'})
     assert heat or st,'no boundary condition'
     assert not st or 'fix' in types,'structural loads need a fixed face'
@@ -403,7 +551,7 @@ def ccx_inp(q,M):
         if heat: o+=[f"*EXPANSION, ZERO={q['Tref']}",f"{m['alpha']}"]
         o+=[f'*SOLID SECTION, ELSET=P{i+1}, MATERIAL=M{i+1}']
     if heat: o+=['*INITIAL CONDITIONS, TYPE=TEMPERATURE',f"NALL,{q['Tref']}"]
-    fix=set(); temp={}; cload={}; cflux={}; film=[]
+    fix=set(); temp={}; cload={n:np.array(v,float) for n,v in (loads or {}).items()}; cflux={}; film=[]
     for n,b in enumerate(B):
         t,v,F=b['type'],b['v'],M['faces'][n]
         assert len(F),f'condition {n+1}: the picked face has no mesh'
@@ -470,9 +618,223 @@ def ccx_solve(q,M,out):
     out['frames']=frames
     out['times']=[q['dur']/q['steps']*(i+1) for i in range(nfr)] if q['steps']>1 else [0]
 
+# ---- two-way FSI with fluid remeshing (large deformation): Elmer flow <-> CalculiX NLGEOM ----
+MID=((0,1),(1,2),(2,0),(3,0),(2,3),(1,3))   # gmsh 10-node tet, nodes 4..9
+TF=((0,1,2,3),(0,3,1,2),(1,3,2,0),(2,3,0,1))  # face corners + opposite corner
+
+def bfaces(T):
+    # boundary faces of tets: {corner set: (3 corners, opposite node)}
+    F={}
+    for row in T:
+        for a,b,c,d in TF:
+            k=frozenset((int(row[a]),int(row[b]),int(row[c])))
+            if k in F: del F[k]
+            else: F[k]=((int(row[a]),int(row[b]),int(row[c])),int(row[d]))
+    return F
+
+def split4(T):
+    # quadratic tet boundary -> 4 linear triangles per face, oriented outward
+    mid={}; 
+    for r in T:
+        for j,(a,b) in enumerate(MID): mid[frozenset((int(r[a]),int(r[b])))]=int(r[4+j])
+    out={}
+    for k,((a,b,c),_) in bfaces(T).items():
+        x,y,z=(mid[frozenset(e)] for e in ((a,b),(b,c),(c,a)))
+        out[k]=((a,x,z),(x,b,y),(z,y,c),(x,y,z))
+    return out
+
+def area_vec(X): return 0.5*np.cross(X[1]-X[0],X[2]-X[0])
+
+def traction(P,T,u,p,mu,tris):
+    # force (N) of the fluid on each wall triangle (node ids of the fluid mesh, P in m)
+    own={}
+    for row in T:
+        for a,b,c,d in TF: own[frozenset((row[a],row[b],row[c]))]=(row,row[d])
+    out=[]
+    for tri in tris:
+        row,opp=own[frozenset(tri)]; X=P[list(tri)]; n=area_vec(X)
+        if n@(P[opp]-X[0])>0: n=-n           # outward from the fluid
+        G=np.linalg.solve(P[row[1:]]-P[row[0]],u[row[1:]]-u[row[0]]).T   # du_i/dx_j
+        out.append(p[list(tri)].mean()*n-mu*(G+G.T)@n)
+    return np.array(out)
+
+def fluid_mesh(X,tris,tags,h):
+    # new volume mesh inside the (deformed) surface triangulation; returns nodes of the surface unchanged
+    ids=sorted({n for t in tris for n in t}); ix={n:i+1 for i,n in enumerate(ids)}
+    o=['$MeshFormat','2.2 0 8','$EndMeshFormat','$Nodes',str(len(ids))]+[f'{ix[n]} '+' '.join(f'{v:.12g}' for v in X[n]) for n in ids]
+    o+=['$EndNodes','$Elements',str(len(tris))]+[f'{i+1} 2 2 {g} {g} '+' '.join(str(ix[n]) for n in t) for i,(t,g) in enumerate(zip(tris,tags))]+['$EndElements']
+    open('s.msh','w').write('\n'.join(o)+'\n')
+    # connected shells: the largest is the outer one, the others are holes
+    root={}
+    def find(a):
+        while root.setdefault(a,a)!=a: root[a]=root[root[a]]; a=root[a]
+        return a
+    for a,b,c in tris: root[find(a)]=find(b); root[find(c)]=find(b)
+    gmsh.initialize(); gmsh.merge('s.msh')
+    surf=[s for _,s in gmsh.model.getEntities(2)]
+    shell={}
+    for s,g in ((s,s) for s in surf):
+        n=next(t for t,tg in zip(tris,tags) if tg==g)[0]; shell.setdefault(find(n),[]).append(s)
+    size=lambda r:np.prod(np.ptp([X[n] for n in ids if find(n)==r],axis=0)+1e-9)
+    order=sorted(shell,key=size,reverse=True)
+    gmsh.model.geo.addVolume([gmsh.model.geo.addSurfaceLoop(shell[r]) for r in order],1)
+    gmsh.model.geo.synchronize()
+    gmsh.model.addPhysicalGroup(3,[1],1)
+    for g in sorted(set(tags)): gmsh.model.addPhysicalGroup(2,[g],g)
+    gmsh.option.setNumber('Mesh.MeshSizeMax',h); gmsh.option.setNumber('Mesh.MshFileVersion',2.2)
+    gmsh.model.mesh.generate(3); gmsh.write('p.msh'); gmsh.finalize()
+
+def flow_solve(q,X,tris,tags,areas):
+    # steady laminar flow on a fresh mesh; X in mm
+    fluid_mesh(X,tris,tags,float(q['h']))
+    run(['ElmerGrid','14','2','p.msh','-out','p','-scale','0.001','0.001','0.001'])
+    B=q['bcs']; st={}
+    keys=[(n,) for n in range(len(B))]+[(len(B),)]
+    open('case.sif','w').write(sif(q,10**5 if len(X)>20000 else 0,keys,areas,st))
+    import glob
+    for fn in glob.glob('**/case*.vtu',recursive=True): os.remove(fn)
+    log_=run(['ElmerSolver','case.sif'])
+    fn=sorted(glob.glob('**/case*.vtu',recursive=True))[-1]
+    P,T,f=read_vtu(fn)
+    assert 'velocity' in f and 'pressure' in f,'the flow result has no velocity/pressure'
+    return P,T,f,st
+
+def solve_fsi_remesh(q,M):
+    mats=q['mats']; B=q['bcs']
+    assert int(q.get('steps',1))==1,'remeshing FSI is steady: set time steps to 1'
+    assert not q.get('turb'),'remeshing FSI is laminar: switch the turbulence model off'
+    fl=[i for i,m in enumerate(mats) if m.get('fl')]; so=[i for i,m in enumerate(mats) if not m.get('fl')]
+    assert fl and so,'FSI needs a fluid part and a solid part'
+    io=[n for n,b in enumerate(B) if b['type'] in ('inlet','outlet')]
+    sb=[n for n,b in enumerate(B) if b['type'] in ('fix','force','press')]
+    assert len(io)+len(sb)==len(B),'remeshing FSI takes only inlet, outlet, fix, force and pressure conditions'
+    assert {'inlet','outlet'}<={B[n]['type'] for n in io} and 'fix' in {B[n]['type'] for n in sb},'needs inlet, outlet and a fixed face'
+    TFl=np.concatenate([M['tets'][i] for i in fl]); TSo=np.concatenate([M['tets'][i] for i in so])
+    X0=np.zeros((max(M['pos'])+1,3))
+    for n,x in M['pos'].items(): X0[n]=x
+    fs=split4(TFl); ss=split4(TSo)
+    ioface={frozenset(int(v) for v in t[:3]):k for k,n in enumerate(io) for t in M['faces'][n]}
+    wall=len(io); tris=[]; tags=[]; inter=[]
+    for k,sub in fs.items():
+        for t in sub:
+            tris.append(t); tags.append(ioface.get(k,wall)+1)
+            if k in ss: inter.append(t)
+    assert inter,'the fluid and solid parts do not touch'
+    inodes=sorted({n for t in inter for n in t})
+    areas=[sum(np.linalg.norm(area_vec(X0[list(t)])) for t,g in zip(tris,tags) if g==k+1)*1e-6 for k in range(len(io))]
+    qf=dict(q,bcs=[B[n] for n in io],mats=[mats[fl[0]]],turb=False,fsi2=False,steps=1,remesh=False)
+    qs=dict(q,bcs=[B[n] for n in sb],mats=[mats[i] for i in so],steps=1,engine='ccx')
+    Ms={'pos':M['pos'],'tets':[M['tets'][i] for i in so],'faces':[M['faces'][n] for n in sb]}
+    mu=float(mats[fl[0]].get('mu',0.001))
+    d=np.zeros_like(X0); om=0.5; prev=None; conv=False; res=0
+    for it in range(1,31):
+        X=X0+d
+        P,T,f,st=flow_solve(qf,X,tris,tags,areas)
+        tree=cKDTree(P); wid=tree.query(X[np.array(inter)]*0.001)[1]
+        F=traction(P,T,f['velocity'],f['pressure'],mu,[tuple(int(v) for v in r) for r in wid])
+        load={}
+        for t,v in zip(inter,F):
+            for n in t: load[n]=load.get(n,0)+v/3
+        inp=ccx_inp(qs,Ms,load).replace('*STEP, INC=1000','*STEP, NLGEOM, INC=1000').replace('*STATIC\n','*STATIC\n0.2,1.0\n')
+        open('solid.inp','w').write(inp)
+        log_=run(['ccx','-i','solid']); assert '*ERROR' not in log_,'CalculiX error: '+log_[log_.index('*ERROR'):][:600]
+        frd=read_frd(open('solid.frd').read()); U=frd['DISP'][-1]
+        new=np.zeros_like(X0)
+        for n,v in U.items(): new[n]=v[:3]
+        r=(new-d)[inodes]; res=np.abs(r).max()/max(np.abs(new).max(),1e-3*float(q['h']))
+        log.append(f'FSI iteration {it}: residual {res:.2e}')
+        if res<5e-3: conv=True; break
+        if prev is not None:     # Aitken relaxation
+            dr=(r-prev).ravel(); om=float(np.clip(-om*(prev.ravel()@dr)/max(dr@dr,1e-30),0.05,1.0))
+        prev=r; d=d+om*(new-d)
+    # one result: deformed solid (corner nodes) + the last fluid mesh
+    sn=sorted({int(v) for row in TSo for v in row[:4]}); ix={n:i for i,n in enumerate(sn)}
+    Ts=[[ix[int(v)] for v in row[:4]] for row in TSo]; ns=len(sn); nf=len(P)
+    tets=np.array(Ts+(T+ns).tolist())
+    pts=np.concatenate([(X0+d)[sn],P*1000])
+    S=frd['STRESS'][-1]
+    vm=lambda s:float(np.sqrt(0.5*((s[0]-s[1])**2+(s[1]-s[2])**2+(s[2]-s[0])**2)+3*(s[3]**2+s[4]**2+s[5]**2)))
+    rnd=lambda a:[float(f'{v:.5g}') for v in a]
+    fr={'U':rnd([np.linalg.norm(d[n]) for n in sn]+[0]*nf),'S':rnd([vm(S[n]) for n in sn]+[0]*nf),
+        'W':rnd([0]*ns+np.linalg.norm(f['velocity'],axis=1).tolist()),'Pa':rnd([0]*ns+f['pressure'].tolist())}
+    st.update(ne=len(tets),nn=len(pts),qmin=M['qmin'],remesh=it)
+    warn=[] if conv else [f'FSI coupling not converged after {it} iterations (residual {res:.1e}); refine the mesh or lower the inlet speed']
+    if st.get('re',0)>2300: warn.append(f"Re={st['re']:.3g} is turbulent but this mode is laminar")
+    faces=[v for tri,_ in bfaces(tets).values() for v in tri]
+    return {'p':pts.round(5).ravel().tolist(),'t':tets.ravel().tolist(),'f':faces,'frames':[fr],'times':[0],'stats':st,'warn':warn}
+
+# ---- one-click self test: builds its own models, runs each feature, returns a text report ----
+def brep(build):
+    gmsh.initialize(); build(gmsh.model.occ); gmsh.model.occ.synchronize(); gmsh.write('t.brep'); gmsh.finalize()
+    return open('t.brep').read()
+
+def pts(c,u,v):
+    # sample points inside a face: centre c and small offsets along u, v
+    return [c[i]+a*u[i]+b*v[i] for a,b in ((0,0),(1,0),(-1,0),(0,1),(0,-1)) for i in range(3)]
+
+def tmat(**kw):
+    return dict(dict(E=210000,nu=0.3,rho=7850,k=45,sig=0,alpha=1.2e-5,mu=0.001,cp=460,c=343,mur=1,NI=0,Br=0,cax=2,mdir=4,epsr=1,tand=0,fl=0),**kw)
+
+def tjob(breps,mats,bcs=(),**kw):
+    return dict(dict(engine='elmer',breps=breps,mats=mats,bcs=list(bcs),h=4,Tref=20,steps=1,dur=1,air=1.5,freq=0,emf=0,turb=False,fsi2=False,wd=0,remesh=False),**kw)
+
+def t_wave():
+    box=brep(lambda o:o.addBox(0,0,0,22.86,10.16,50))
+    face=lambda z:[pts((11.43,5.08,z),(4,0,0),(0,2,0))]
+    r=solve(tjob([box],[tmat()],[{'type':'eport','v':[1],'faces':face(0)},{'type':'eabs','v':[1],'faces':face(50)}],emf=1e10,h=2.4))
+    s=r['stats']['sp']; v=[float(x) for x in re.findall(r'= ([\d.]+)',s)]
+    return v[0]<0.08 and abs(v[1]-1)<0.08, s+f" | Emax={max(r['frames'][0]['E']):.3f}"
+
+def coil_parts():
+    coil=brep(lambda o:o.cut([(3,o.addCylinder(0,0,-10,0,0,20,18))],[(3,o.addCylinder(0,0,-10,0,0,20,12))]))
+    core=brep(lambda o:o.addCylinder(0,0,-20,0,0,40,8))
+    return [coil,core]
+
+def core_max(r,key):
+    P=np.reshape(r['p'],(-1,3)); m=(np.hypot(P[:,0],P[:,1])<6)&(abs(P[:,2])<10)
+    return float(np.array(r['frames'][0][key])[m].max())
+
+def t_sat():
+    br=coil_parts(); bh=[[0,0],[200,.7],[500,1.15],[1000,1.35],[2000,1.5],[5000,1.65],[10000,1.75],[50000,2.1]]
+    res=[solve(tjob(br,[tmat(NI=20000),tmat(mur=1000,**x)],h=3)) for x in ({},{'bh':bh})]
+    a,b=(core_max(r,'B') for r in res)
+    return b<0.9*a and not any('saturation' in w for w in res[1]['warn']), f'core B: linear {a:.0f} mT, B-H {b:.0f} mT; {res[1]["warn"]}'
+
+def t_eddy():
+    face=lambda z:pts((0,0,z),(4,0,0),(0,4,0))
+    r=solve(tjob(coil_parts(),[tmat(NI=500),tmat(rho=2700,k=200,cp=900,sig=3e7)],[{'type':'conv','v':[10,20],'faces':[face(-20),face(20)]}],emf=50,h=3))
+    j,t=core_max(r,'J'),core_max(r,'T')
+    return j>0 and 20<t<2000, f"J={j:.3g} A/mm2, T={t:.4g} C, Qmax={max(r['frames'][0].get('Q',[0])):.3g} W/m3"
+
+def t_fsi():
+    flap=lambda o:o.addBox(48,0,0,4,12,10)
+    fluid=brep(lambda o:o.cut([(3,o.addBox(0,0,0,100,20,10))],[(3,flap(o))]))
+    bcs=[{'type':'inlet','v':[0.02],'faces':[pts((0,10,5),(0,5,0),(0,0,3))]},{'type':'outlet','v':[0],'faces':[pts((100,10,5),(0,5,0),(0,0,3))]},
+         {'type':'fix','v':[],'faces':[pts((50,0,5),(1,0,0),(0,0,3))]}]
+    r=solve(tjob([fluid,brep(flap)],[tmat(fl=1,rho=1000),tmat(E=0.5,rho=1100)],bcs,h=2.5,fsi2=True,remesh=True))
+    u=max(r['frames'][0]['U'])
+    return 0<u<10 and not any('converged' in w for w in r['warn']), f"Umax={u:.4g} mm, iterations={r['stats']['remesh']}; {r['warn']}"
+
+TESTS=(('waveguide S-parameters',t_wave),('iron saturation',t_sat),('eddy current + heat',t_eddy),('FSI remeshing',t_fsi))
+
+def selftest():
+    rep=[]; home=os.getcwd()
+    for name,fn in TESTS:
+        del log[:]; os.chdir(tempfile.mkdtemp()); t0=time.time()
+        try: ok,info=fn(); rep.append(f"{'PASS' if ok else 'CHECK'} {name} ({time.time()-t0:.0f}s): {info}")
+        except Exception as e:
+            try: gmsh.finalize()
+            except Exception: pass
+            text='\n'.join(log); err=[l for l in text.splitlines() if re.search('error',l,re.I)][-6:]
+            rep.append(f"FAIL {name} ({time.time()-t0:.0f}s): {type(e).__name__}: {e}\n"+'\n'.join(err)+'\n--- log tail ---\n'+text[-900:])
+    os.chdir(home)
+    return {'report':'\n\n'.join(rep),'p':[],'f':[],'t':[],'frames':[{}],'times':[0],'stats':{},'warn':[]}
+
 def solve(q):
+    if q.get('selftest'): return selftest()
     V,F,st,keys,areas,M=mesh(q)
     out={'p':V.round(5).ravel().tolist(),'f':F.ravel().tolist(),'t':[],'frames':[{}],'times':[0],'stats':st,'warn':[]}
+    if q['engine']=='elmer' and q.get('fsi2') and q.get('remesh'): return solve_fsi_remesh(q,dict(M,qmin=st['qmin']))
     if q['engine']=='ccx': ccx_solve(q,M,out)
     elif q['engine']=='elmer':
         if is_ac(q):  # at least 8 quadratic elements per wavelength
@@ -481,8 +843,14 @@ def solve(q):
                 out['warn'].append(f'element size reduced to {need_h:.3g} mm for this frequency')
                 V,F,st,keys,areas,M=mesh(dict(q,h=need_h))
                 out.update(p=V.round(5).ravel().tolist(),f=F.ravel().tolist(),stats=st)
+        if is_em(q):
+            need_h=em_need_h(q)
+            if float(q['h'])>need_h*1.01:
+                out['warn'].append(f'element size reduced to {need_h:.3g} mm for this frequency')
+                V,F,st,keys,areas,M=mesh(dict(q,h=need_h))
+                out.update(p=V.round(5).ravel().tolist(),f=F.ravel().tolist(),stats=st)
         run(['ElmerGrid','14','2','p.msh','-out','p','-scale','0.001','0.001','0.001'])
-        open('case.sif','w').write(sif(q,st['nn'],keys,areas,st,M['nif']))
+        open('case.sif','w').write(sif(q,st['nn'],keys,areas,st,M['nif'],M.get('ports')))
         sat=is_mag(q) and any(m.get('bh') for m in q['mats'])
         if sat:
             try: elog=run(['ElmerSolver','case.sif']); c=mag_change(elog)
@@ -503,21 +871,44 @@ def solve(q):
             if st['re']<2300 and q.get('turb'): out['warn'].append(f"Re={st['re']:.3g} is laminar: the turbulence model should be off")
         import glob
         files=sorted(glob.glob('**/case*.vtu',recursive=True)); assert files,'no result file'
-        frames=[]
+        frames=[]; harm=is_mag(q) and em_freq(q)>0
+        if harm:
+            st['harm']=1; out['warn']+=skin_warnings(q)
+            if sat: out['warn'].append('saturation in a harmonic analysis is a first-harmonic approximation')
+        wave=is_em(q)
+        if wave: st['em']=1
         for fn in files:
-            points,T,f=read_vtu(fn)
+            points,T,f=read_vtu(fn,EM_FIELDS if wave else HARM_FIELDS if harm else FIELDS)
             if not frames:
                 used,inv=np.unique(T,return_inverse=True); P=points[used]*1000
                 out['p']=P.round(5).ravel().tolist(); out['t']=inv.ravel().tolist()
                 out['f']=cKDTree(P).query(V)[1][F].ravel().tolist()
             r={}
             if 'acoustic re' in f: f={'acoustic re':np.hypot(f['acoustic re'],f['acoustic im'])}
-            if is_mag(q): f={k:v for k,v in f.items() if k=='magnetic flux density'}
+            if is_mag(q) and not harm: f={k:v for k,v in f.items() if k=='magnetic flux density'}
             for key,name,scale,nc in FIELDS:
                 k=name if name in f else None
                 if k:
                     x=np.linalg.norm(f[k],axis=1) if nc>1 else f[k]
                     r['Ac' if key=='Ar' else key]=[float(f'{v:.5g}') for v in x[used]*scale]
+            if harm:
+                # complex fields -> peak amplitude
+                for key,name,scale,nc in HARM_FIELDS[0::2][:2]:
+                    im=name[:-2]+'im'; assert name in f and im in f,f'the result file has no {name[:-3]}'
+                    x=np.sqrt((f[name]**2).sum(1)+(f[im]**2).sum(1))
+                    r[key[0]]=[float(f'{v:.5g}') for v in x[used]*scale]
+                if q['bcs']:
+                    assert 'temperature' in f,'the result file has no temperature'
+                    t=f['temperature'][used]; r['T']=[float(f'{v:.5g}') for v in np.where(t==0,float(q['Tref']),t)]
+                if 'joule heating' in f: r['Q']=[float(f'{v:.5g}') for v in f['joule heating'][used]]
+            if wave:
+                assert 'electric field re' in f and 'electric field im' in f,'the result file has no electric field'
+                x=np.sqrt((f['electric field re']**2).sum(1)+(f['electric field im']**2).sum(1))
+                r['E']=[float(f'{v:.5g}') for v in x[used]]
+                text,power=sparams(q,M['ports'],points*1000,f['electric field re']+1j*f['electric field im'])
+                if text:
+                    st['sp']=text
+                    if power>1.05: out['warn'].append(f'S-parameters give power {power:.2f} > 1: refine the mesh or move the ports away from discontinuities')
             assert r,'the result file has none of the expected fields'
             frames.append(r)
         out['frames']=frames
