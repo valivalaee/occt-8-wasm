@@ -1227,7 +1227,7 @@ def t_fsi_bodies():
 TESTS=(('two solids contact',t_fsi_bodies),('wall contact FSI',t_fsi_contact),('large deformation FSI',t_fsi_large),('waveguide S-parameters',t_wave),('iron saturation',t_sat),('eddy current + heat',t_eddy),('FSI remeshing',t_fsi))
 
 # tests that already passed are not repeated (empty this set to run everything again)
-PASSED={'large deformation FSI','wall contact FSI','FSI remeshing','waveguide S-parameters','iron saturation','eddy current + heat'}
+PASSED={'large deformation FSI','two solids contact','FSI remeshing','waveguide S-parameters','iron saturation','eddy current + heat'}
 
 def one_test(name):
     global DEADLINE
