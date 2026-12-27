@@ -1,0 +1,13 @@
+name: bolt-test
+on:
+  workflow_dispatch:
+  push:
+    paths: [bolt_test.inp, .github/workflows/bolt.yml]
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y calculix-ccx
+      - run: ccx bolt_test
+      - run: cat bolt_test.dat
